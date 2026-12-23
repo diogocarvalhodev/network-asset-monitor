@@ -56,9 +56,13 @@ liberados, e não existe opção para desligar a proteção.
   início do processo.
 - O DNS roda em uma thread, para não travar o loop. No timeout a checagem termina, mas a thread só
   é liberada quando o sistema desiste da consulta.
+- O httpx deixa o socket aberto quando é cancelado durante o handshake TLS. Um alvo lento de propósito
+  acumularia conexões. Por isso a checagem guarda a conexão que abriu e a fecha sempre: em sucesso,
+  erro, timeout ou cancelamento.
 - Se a conexão falha em um IP, tenta o próximo já validado, dentro do mesmo prazo.
 - A lista de endereços de metadata é mantida à mão. Ela só importa para os que ficam fora de
-  link-local, como o do Azure.
+  link-local, como os do Azure, e para
+  os que ficam em ULA, como os da AWS, do Google Cloud, da Oracle e da Scaleway.
 - A política protege as conexões da aplicação. Em produção, um firewall de saída é a segunda camada.
 
 ## 6. Ping sem privilégio
