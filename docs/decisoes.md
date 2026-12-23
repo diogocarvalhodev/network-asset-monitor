@@ -11,7 +11,7 @@ O tooling reaproveitado inclui `scripts/check.py`, `Makefile`, `Dockerfile`, `.d
 `docker-compose.yml`, `.github/workflows/ci.yml`, `.gitignore`, `.python-version`, `LICENSE`,
 a configuração do Alembic e a configuração das ferramentas em `pyproject.toml`.
 Também reaproveitei a fixture de banco temporário com migrações (`tests/integration/conftest.py`),
-a paginação (`app/api/routes.py`), a leitura em snapshot, a resposta 503 e `/health`
+a paginação (`app/api/routes.py` e `Page` em `app/api/schemas.py`), a leitura em snapshot, a resposta 503 e `/health`
 (`app/api/main.py`), além do teste de `/health` (`tests/unit/test_health.py`).
 
 ## 2. Estados, incidentes e histórico
@@ -70,7 +70,7 @@ As checagens esperam rede ou subprocesso. Uso `asyncio` para executar várias se
 checagem. O SQLAlchemy é síncrono e roda em um executor próprio de threads. O DNS usa threads do
 executor padrão, porque `getaddrinfo` bloqueia. O webhook tem um executor de DNS separado, de duas threads (§7).
 
-O executor separado protege o acesso ao banco de consultas DNS presas. Seu tamanho acompanha
+O executor próprio do banco protege o acesso ao banco de consultas DNS presas. Seu tamanho acompanha
 o pool de conexões (`WORKER_CONCURRENCY + 1` vagas). O timeout encerra a espera assíncrona,
 mas uma thread DNS pode continuar ocupada. Muitas consultas presas podem causar `dns_timeout`
 em ativos saudáveis cadastrados por nome.
@@ -123,7 +123,7 @@ as conexões abertas pelo httpx. O webhook reaproveita a mesma política e conex
 Há um operador só. Contas e tokens com expiração seriam código sem uso aqui.
 O cabeçalho `X-API-Key` usa uma chave de pelo menos 16 caracteres ASCII
 imprimíveis, sem espaços nas pontas. A API exige a configuração ao subir e compara em tempo constante.
-Um middleware garante que rotas novas já nasçam protegidas, com exceção de `/health`, `/metrics`, `/docs`,
+Um middleware protege todas as rotas, inclusive as novas, exceto `/health`, `/metrics`, `/docs`,
 `/docs/oauth2-redirect` e `/openapi.json`. O Compose usa HTTP sem TLS. Fora da máquina local,
 seria necessário TLS para proteger a chave em trânsito.
 
