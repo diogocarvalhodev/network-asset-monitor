@@ -1,206 +1,169 @@
 # Decisões
 
-## 1. Stack
-Python 3.12, FastAPI, SQLAlchemy 2, Alembic, PostgreSQL, httpx, asyncio e prometheus-client, com
-versões travadas em `uv.lock`. Sem Celery: o PostgreSQL será a fila do worker.
+## 1. Stack e origem do código
 
-## 2. Origem do código
-O código é escrito do zero. Só o tooling foi copiado de outro projeto meu, o
-`pncp-tender-monitor`, e adaptado: `scripts/check.py`, `Makefile`, `Dockerfile`,
-`.dockerignore`, `docker-compose.yml`, workflow de CI, `.gitignore`, `.python-version`,
-`LICENSE`, configuração do Alembic e configuração das ferramentas no `pyproject.toml`.
-Nenhuma regra de negócio veio de lá.
+Usei Python 3.12, FastAPI, SQLAlchemy 2, Alembic, PostgreSQL, httpx, asyncio e prometheus-client.
+As dependências Python estão travadas em `uv.lock`. O PostgreSQL também serve de fila (§3).
 
-## 3. Estados e confirmação
+O código da aplicação, os testes de negócio, o cenário e o painel foram escritos do zero.
+Adaptei o tooling de outro projeto meu, `pncp-tender-monitor`.
+Os arquivos reaproveitados são `scripts/check.py`, `Makefile`, `Dockerfile`, `.dockerignore`,
+`docker-compose.yml`, `.github/workflows/ci.yml`, `.gitignore`, `.python-version`, `LICENSE`,
+a configuração do Alembic e a configuração das ferramentas em `pyproject.toml`.
 
-A transição é uma função pura de estado, sequências, limiares e resultado. Uma falha
-zera a sequência de sucessos e vice-versa. O primeiro sucesso em `unknown` leva a
-`ok`. Os limiares (2 por padrão) confirmam a queda e a recuperação, evitando incidentes
-por falhas isoladas, ao custo de atrasar a confirmação. Enquanto `down`, o incidente
-permanece aberto até atingir o limiar de recuperação. Alternância em `degraded` pode
-manter o ativo nesse estado indefinidamente. A unicidade da tentativa e do incidente
-aberto é garantida pelo PostgreSQL.
+## 2. Estados, incidentes e histórico
 
-## 4. Índices
+A transição é uma função pura (`app/domain/state.py`). Ela recebe estado, sequências, limiares e
+resultado. Um resultado contrário zera a outra sequência. O primeiro sucesso em `unknown` leva a
+`ok`. Com os limiares padrão de 2, a primeira falha leva a `degraded`, a segunda a `down`.
+Em `down`, são necessários dois sucessos seguidos para fechar o incidente.
+Isso evita incidentes por falhas isoladas. Alternância em `degraded` pode durar indefinidamente.
 
-- Índice parcial de `asset(next_check_at)` para buscar ativos habilitados com checagem vencida.
-- Índice de `check_result(asset_id, at)` para consultar o histórico de um ativo em ordem temporal.
-- Índice de `incident(asset_id)` para o delete em cascata não varrer a tabela: o índice único
-  cobre só os incidentes abertos. A listagem ordena por `id` e usa a chave primária.
+O intervalo é configurável por ativo. Com duas falhas, a confirmação espera mais um
+intervalo após a primeira falha. Na demo, o intervalo é de 5 s. Uma queda pode levar cerca de
+10 s para ser confirmada, mais o tempo das checagens, espera pela fila e pelo banco.
 
-## 5. Proteção contra SSRF
+A transação de aplicação trava o ativo. Um índice único parcial de `incident(asset_id)` com
+`closed_at IS NULL` impede dois incidentes abertos. A restrição única de `check_result.attempt_id`
+impede dois registros da mesma tentativa.
 
-O monitor acessa endereços que outra pessoa cadastrou. Sem proteção, alguém poderia usá-lo para
-alcançar o que só o servidor enxerga: o banco, a rede interna ou o serviço de metadata da nuvem,
-que entrega credenciais. Isso é SSRF (o servidor fazendo a requisição no lugar do atacante).
+Uso um índice parcial em `asset(next_check_at)` para buscar ativos habilitados e vencidos.
+O índice de `check_result(asset_id, at)` ajuda a consultar o histórico. O índice completo
+de `incident(asset_id)` ajuda na exclusão em cascata, inclusive dos incidentes fechados.
+A listagem de incidentes usa a chave primária para ordenar.
+Esses índices custam espaço e trabalho nas escritas.
 
-**Como funciona.** `app/checks/policy.py` é o único lugar que decide. Ele valida o formato do alvo,
-resolve o nome, confere **todos** os endereços e devolve os IPs permitidos. A checagem conecta
-nesses IPs, nunca no nome.
+O histórico cresce sem retenção automática. Excluir um ativo remove seus resultados e incidentes.
+Se o volume crescer, definiria um prazo de retenção e excluiria resultados antigos em lotes.
+Guardaria agregados por período, se necessário, e avaliaria particionar por data com a carga medida.
 
-- **Um endereço ruim recusa o alvo inteiro.** Escolher só os bons deixaria o dono do DNS misturar
-  um endereço interno na resposta e tentar de novo.
-- **Sem segunda resolução.** Validar o nome e depois conectar pelo nome abre uma brecha: o DNS pode
-  mudar entre os dois passos (DNS rebinding). Por isso a URL usada na conexão já leva o IP. O
-  `Host`, o SNI e a verificação do certificado continuam com o nome original.
-- **Só endereço público.** Também são recusadas as faixas IPv6 que podem carregar um IPv4 dentro
-  (mapeado, NAT64, 6to4 e Teredo), pois esconderiam um endereço interno.
-- **Sem redirect e sem proxy do ambiente.** O redirect levaria a um alvo que não foi validado; o
-  proxy faria a conexão por nós, fora da política.
+## 3. PostgreSQL como fila e lease
 
-**Rede privada é escolha do operador.** `ALLOWED_PRIVATE_NETWORKS` libera sub-redes específicas
-(RFC 1918 ou ULA). Valor inválido impede a API de subir. Loopback, link-local e metadata nunca são
-liberados, e não existe opção para desligar a proteção.
+Cada ativo tem `next_check_at`, `claim_token` e `lease_until`. Usar o banco como fila reduz o
+número de serviços e permite gravar resultado e agendamento juntos. Se a fila disputar recursos
+com consultas ou precisar de prioridades e roteamento, mediria a carga e avaliaria um broker.
 
-**Custos e limites.**
+O worker busca só os ativos para os quais tem vagas. Usa `FOR UPDATE SKIP LOCKED` para pular linhas
+travadas por outro worker, por ordem de atraso. Grava um token novo e um lease de 30 s e confirma a
+transação. A checagem de rede acontece fora dessa transação e tem prazo máximo de 10 s.
 
-- O prazo cobre DNS, conexão e resposta juntos. A latência também inclui o DNS e, no ping, o
-  início do processo.
-- O DNS roda em uma thread, para não travar o loop. No timeout a checagem termina, mas a thread só
-  é liberada quando o sistema desiste da consulta.
-- O httpx deixa o socket aberto quando é cancelado durante o handshake TLS. Um alvo lento de propósito
-  acumularia conexões. Por isso a checagem guarda a conexão que abriu e a fecha sempre: em sucesso,
-  erro, timeout ou cancelamento.
-- Se a conexão falha em um IP, tenta o próximo já validado, dentro do mesmo prazo.
-- A lista de endereços de metadata é mantida à mão. Ela só importa para os que ficam fora de
-  link-local, como os do Azure, e para
-  os que ficam em ULA, como os da AWS, do Google Cloud, da Oracle e da Scaleway.
-- A política protege as conexões da aplicação. Em produção, um firewall de saída é a segunda camada.
+Na aplicação, outra transação trava o ativo. Lê `clock_timestamp()` após a trava.
+Confere se o ativo existe, está habilitado, tem o mesmo token e o lease está válido.
+Grava resultado, estado, incidente e próximo horário juntos. Limpa o token e o lease.
+A próxima checagem parte do instante de aplicação mais o intervalo, evitando rajadas após atrasos.
 
-## 6. Ping sem privilégio
+Se o worker morrer, o lease expira e outro pode assumir. A checagem pode se repetir.
+Um resultado atrasado ou reaplicado é descartado. As restrições do banco também protegem o histórico (§2).
 
-O ping é o binário do sistema, chamado com lista de argumentos, sem shell e só com o IP validado.
-Abrir socket ICMP no Python exigiria mais código e, em geral, mais permissão. Na imagem ele roda
-como usuário comum. No timeout ou no cancelamento, o processo é encerrado.
+`PATCH` e `DELETE` disputam a mesma trava. Desativar o ativo ou mudar tipo ou alvo volta a `unknown`,
+zera as sequências, invalida o claim e fecha o incidente na mesma transação, sem aviso de recuperação.
+Reativar torna a checagem imediatamente elegível. Mudar nome, intervalo, prazo ou limiares conserva
+o claim. Uma checagem em andamento usa o prazo antigo e aplica os limiares novos.
 
-## 7. PostgreSQL como fila e lease
+## 4. asyncio e trabalho bloqueante
 
-O próprio cadastro indica quando cada ativo deve ser checado. Isso permite começar com um banco,
-sem operar um broker e sem coordenar dois sistemas para agendar e gravar o resultado. Se a fila
-passar a disputar recursos com as consultas ou exigir roteamento e prioridades mais elaboradas,
-vale medir a carga e considerar um broker.
+As checagens esperam rede ou subprocesso. Uso `asyncio` para executar várias sem uma thread por
+checagem. O SQLAlchemy é síncrono e roda em um executor próprio de threads. O DNS usa threads do
+executor padrão, porque `getaddrinfo` bloqueia. O webhook tem um executor de DNS separado, de duas threads (§7).
 
-Cada worker busca apenas o número de ativos para o qual tem vagas livres. A transação usa
-`FOR UPDATE SKIP LOCKED` para pular linhas que outro worker já travou, por ordem de atraso.
-Grava um token UUID novo e um lease de 30 segundos e confirma a transação. A checagem de rede
-tem prazo máximo de 10 segundos e acontece fora do banco, sem manter a trava.
+O executor do banco e o pool de conexões têm `WORKER_CONCURRENCY + 1` vagas.
+Isso protege o acesso ao banco de consultas DNS presas. O timeout encerra a espera assíncrona,
+mas uma thread DNS pode continuar ocupada. Muitas consultas presas causam `dns_timeout` em outros alvos.
 
-Na aplicação, outra transação trava o ativo. Só depois da trava lê `clock_timestamp()` do
-PostgreSQL e confere se o ativo continua habilitado, com o mesmo token e lease válido. Resultado,
-estado, incidente, liberação do claim e agendamento são confirmados juntos. A próxima checagem
-é marcada pelo instante da aplicação mais o intervalo configurado, evitando rajadas após atrasos.
-Se o worker cair ou a checagem tiver um erro inesperado, outro worker pode assumir após o lease.
-A checagem pode se repetir. Um resultado atrasado ou reaplicado é descartado, e os índices únicos
-protegem também o histórico por tentativa e o incidente aberto por ativo.
+Por processo, `WORKER_CONCURRENCY` limita checagens simultâneas (1 a 32, padrão 8).
+`WORKER_POLL_INTERVAL_S` define a pausa entre buscas (1 a 60 s, padrão 1).
+Conexão ao banco, espera no pool e cada instrução têm prazos de 5 s. O cliente também configura
+keepalive após 5 s ociosos, com 3 sondas a cada 2 s, e `tcp_user_timeout` de 10 s, quando suportados.
+Se o PostgreSQL congelar com o TCP ainda respondendo, a instrução pode ficar presa.
+O prazo depende do servidor.
 
-O loop usa `asyncio` para as checagens e um executor próprio de threads (`run_in_executor`) para
-o SQLAlchemy síncrono. O executor tem `WORKER_CONCURRENCY + 1` threads, o mesmo tamanho do pool
-de conexões. Assim, consultas DNS presas no executor padrão do loop não bloqueiam o claim nem
-a aplicação dos resultados. Muitas consultas presas ainda podem gerar `dns_timeout` em ativos
-saudáveis cadastrados por nome, pois disputam as threads do DNS.
+Falhas de banco na busca são registradas e o worker volta a buscar após a pausa. Erros de aplicação
+deixam o lease expirar. Em SIGTERM ou SIGINT, ele para de buscar e dá até 15 s para drenar checagens
+e webhooks. Cancela o restante. Um watchdog força a saída após 20 s, inclusive com threads presas.
 
-`WORKER_CONCURRENCY` (1 a 32, padrão 8) limita as checagens simultâneas por processo e
-`WORKER_POLL_INTERVAL_S` (1 a 60, padrão 1) controla a pausa entre buscas. O acesso ao banco tem
-prazos de 5 segundos para conexão, espera no pool e execução de cada instrução no servidor.
-Para detectar perda da conexão TCP, o cliente configura keepalive após 5 segundos ociosos,
-com 3 sondas a cada 2 segundos, e `tcp_user_timeout` de 10 segundos, quando suportados pelo
-sistema operacional. Esses parâmetros ajudam a detectar uma interrupção da rede antes do
-fim do lease. Se o servidor congelar com o TCP ainda respondendo, a consulta pode ficar presa,
-pois o prazo da instrução depende do próprio PostgreSQL.
+## 5. Checagens e proteção contra SSRF
 
-Quando detecta falha de banco, o worker registra um código e volta a buscar após a pausa.
-Erros de aplicação deixam o lease disponível para expirar. Ao receber SIGTERM, o worker
-encerra as buscas e dá até 15 segundos para as tarefas em andamento terminarem antes de
-cancelá-las. Há um limite total de 20 segundos para a saída do processo, inclusive durante
-o encerramento dos executores de DNS e banco, caso uma thread continue bloqueada.
+SSRF ocorre quando alguém usa o servidor para acessar um destino que só ele alcança, como o banco,
+a rede interna ou o serviço de metadata da nuvem. `app/checks/policy.py` concentra a política.
+A API verifica a parte que dispensa DNS. O worker valida todos os endereços resolvidos na hora de conectar.
+Um endereço proibido recusa o alvo inteiro. A conexão usa o IP validado para evitar que uma nova
+consulta DNS mude o destino (DNS rebinding). Em HTTP, o nome original continua no `Host`, no SNI
+e na verificação do certificado.
 
-## 8. API com uma chave
+Por padrão, só são permitidos endereços globais. A política recusa loopback, link-local, multicast,
+endereços reservados e faixas IPv6 que carregam IPv4, como mapeados, NAT64, 6to4 e Teredo.
+O operador pode liberar sub-redes privadas RFC 1918 ou ULA em `ALLOWED_PRIVATE_NETWORKS`.
+Loopback, link-local e metadata conhecidos continuam bloqueados. A lista de endereços especiais
+de metadata é mantida à mão. Valor inválido de configuração impede a inicialização.
+Usaria um firewall de saída como segunda camada em produção.
 
-Há um operador só, então uma chave no cabeçalho `X-API-Key` basta; contas e tokens com expiração
-seriam código sem uso aqui. Ela é comparada em tempo constante e a API não sobe sem uma chave de
-pelo menos 16 caracteres. A checagem é um middleware com lista de exceções (`/health`, `/metrics` e a
-documentação), então uma rota nova já nasce protegida. O tráfego é HTTP puro: fora da máquina
-local, a chave só é segura atrás de TLS.
+HTTP usa GET, aceita `http` e `https` e recusa credenciais na URL. Só 2xx é sucesso.
+Desativa redirects e proxy do ambiente e lê apenas os cabeçalhos. TCP tem sucesso ao abrir a conexão.
+Ping usa o binário do sistema com argumentos e o IP validado, sem shell. No Docker, roda como
+usuário comum. Timeout e cancelamento encerram o subprocesso.
 
-Os erros não devolvem a entrada recebida. No 422, `loc` repete só nomes de campos conhecidos e
-índices (nome desconhecido vira `<unknown>`) e `msg` é um texto fixo. Um alvo recusado responde
-422 com um código fixo. O cadastro só confere o que dispensa DNS; a decisão final continua sendo a
-do worker, na conexão.
+O prazo da checagem inclui DNS, conexão e resposta. A latência de sucesso inclui essas etapas.
+Se uma conexão falhar com erro de conexão, tenta o próximo IP validado dentro do mesmo prazo.
+Para evitar sockets pendurados no cancelamento durante o handshake TLS, o código guarda e fecha
+as conexões abertas pelo httpx. O webhook reaproveita a mesma política e conexão por IP (§7).
 
-O log de acesso do Uvicorn é desligado pela própria aplicação ao subir, em qualquer forma de
-iniciá-la, porque a URL pode trazer uma chave ou um alvo que o cliente pôs no lugar errado, mesmo
-sem autenticação. Não há log substituto: perde-se o registro de quem chamou o quê. A garantia vale
-para esta aplicação nas configurações normais; o nível `trace` do Uvicorn registra detalhes de
-cada requisição e um proxy na frente tem o próprio log, que precisa ser configurado à parte.
+## 6. API com uma chave
 
-## 9. Mudança de ativo com checagem em andamento
+Há um operador só. O cabeçalho `X-API-Key` usa uma chave de pelo menos 16 caracteres ASCII
+imprimíveis, sem espaços nas pontas. A API exige a configuração ao subir e compara em tempo constante.
+Um middleware protege as rotas, com exceção de `/health`, `/metrics`, `/docs`,
+`/docs/oauth2-redirect` e `/openapi.json`. O Compose usa HTTP sem TLS. Fora da máquina local,
+seria necessário TLS para proteger a chave em trânsito.
 
-`PATCH` e `DELETE` travam a mesma linha que o worker trava para aplicar um resultado, então um
-acontece depois do outro. Desativar ou trocar `kind`/`target` volta a `unknown`, apaga o claim e
-fecha o incidente aberto na mesma transação: o resultado atrasado não encontra o token e é
-descartado. Mudar nome, intervalo, prazo ou limiares mantém o claim. Consequência: uma checagem em
-andamento grava com o prazo antigo e aplica os limiares novos.
+As listas usam paginação (até 100 itens por página) e um snapshot por leitura para manter itens e
+total coerentes. Páginas distantes têm custo crescente de `OFFSET`. A rota `/health` verifica a API HTTP.
 
-## 10. Webhook de incidentes
+Os erros de validação omitem a entrada bruta e trocam nomes de campos desconhecidos por `<unknown>`.
+Alvos recusados retornam códigos fixos. Erros de banco retornam uma mensagem genérica.
+O log de acesso do Uvicorn é desligado para evitar registrar uma chave ou alvo na URL.
+Perde-se o registro de quem chamou cada rota. Logs em nível `trace` e logs de proxies exigem cuidado próprio.
 
-`WEBHOOK_URL` é opcional, vem do ambiente e é validada na inicialização do worker. A validação de
-DNS acontece a cada aviso, com a mesma política e conexão HTTP por IP validado das checagens.
-O nome original continua no cabeçalho Host e na validação TLS. Todos os endereços da resposta
-DNS precisam ser permitidos. Usa-se o primeiro deles para uma única tentativa de POST, sem
-redirect, proxy ou leitura do corpo de resposta.
-O prazo de 5 segundos inclui DNS, conexão e recebimento dos cabeçalhos. Só 2xx conta como sucesso.
+## 7. Webhook de melhor esforço
 
-Após confirmar a transação, o resultado da aplicação traz os dados do incidente aberto ou
-recuperado. O worker coloca o evento em uma fila de memória (64 avisos pendentes por processo),
-atendida por dois consumidores que não ocupam vagas de checagem. Uma fila cheia descarta o
-evento imediatamente. O JSON leva o tipo do evento, os IDs do incidente e do ativo, o nome do
-ativo, a data UTC da transição e o código do motivo. O motivo de recuperação é `recovered`.
-O alvo não integra o JSON. O fechamento administrativo via API não produz aviso.
+Um destino opcional (`WEBHOOK_URL`) vem do ambiente. O worker valida o formato ao iniciar e valida
+o DNS a cada envio. Faz uma tentativa de POST ao primeiro IP validado, sem proxy, redirect ou leitura
+do corpo da resposta. Só 2xx indica sucesso. O prazo de 5 s inclui DNS, conexão e cabeçalhos.
 
-O aviso é de melhor esforço. Pode se perder por fila cheia, falha de DNS ou conexão, recusa
-da política, timeout, resposta diferente de 2xx, erro inesperado ou saída do processo.
-O destinatário pode ter recebido um evento cujo prazo expirou antes da resposta. Dois
-consumidores podem entregar eventos fora da ordem de aplicação. Não há persistência,
-confirmação de entrega ou nova tentativa. Um resultado descartado pelo lease não produz aviso.
-Uma aplicação que termina após a drenagem pode confirmar o incidente sem aviso nem métrica.
+Após o commit, o worker coloca o evento em uma fila em memória de 64 avisos, com dois consumidores.
+Isso separa o envio das vagas de checagem. O JSON inclui tipo de evento, IDs do incidente e ativo,
+nome do ativo, data UTC e motivo em código fixo. O alvo fica de fora. O fechamento administrativo
+e resultados descartados pelo lease não geram aviso.
 
-As consultas de DNS do webhook têm executor exclusivo de duas threads. Mesmo após timeout,
-cada consulta retém sua vaga até o retorno do resolvedor do sistema. Isso limita o trabalho
-pendente e evita disputar o executor das checagens. Ao encerrar, o worker dá o mesmo prazo de
-15 segundos às checagens e aos avisos. Os eventos restantes são descartados e registrados.
-O watchdog de 20 segundos também cobre o encerramento do executor do webhook.
+Sim, o aviso pode se perder. Fila cheia, falha de entrega, timeout ou encerramento descartam eventos.
+Timeout pode ocorrer mesmo que o destino tenha recebido o aviso. Dois consumidores podem entregar
+fora de ordem. Uma aplicação que confirme o resultado após a drenagem pode ficar sem aviso e métrica.
+O DNS do webhook tem duas threads exclusivas. Cada consulta retém sua vaga até o resolvedor retornar.
 
-## 11. Métricas
+Essa escolha evita que uma falha no envio bloqueie a checagem. Se a entrega precisar ser confiável,
+gravaria uma outbox na mesma transação do incidente e usaria retries com identificação do evento.
 
-Cada processo worker mantém seu próprio registro Prometheus, exposto em `WORKER_METRICS_PORT`
-(padrão 9100). No Compose, a porta é acessível pela rede interna, sem publicação no host.
-Fora do Compose, a porta de métricas do worker escuta em todas as interfaces, sem autenticação.
+## 8. Métricas e demonstração local
 
-- `netmon_checks_total{kind,result}` conta os resultados de checagem após a tentativa de
-  aplicação (inclusive descartes e falhas de aplicação), com resultado `success` ou `failure`.
-  `netmon_check_duration_seconds{kind}` mede o tempo da checagem, incluindo DNS, sem o banco.
-- `netmon_discarded_results_total` conta os descartes pela fila.
-- `netmon_webhooks_total{result}` conta os resultados dos avisos, inclusive perdas por fila
-  cheia e encerramento. Os valores dos labels são códigos fixos.
+Contadores somam eventos ao longo do tempo. Cada worker expõe `netmon_checks_total` (tipo e resultado),
+`netmon_discarded_results_total` e `netmon_webhooks_total` (resultado). O contador de checagens inclui
+resultados descartados e falhas de aplicação. Reiniciar o processo reinicia seus contadores.
+O histograma `netmon_check_duration_seconds` guarda a distribuição dos tempos por tipo, incluindo DNS,
+sem o banco. Permite estimar percentis, como o p95.
 
-`GET /metrics` da API é público e calcula `netmon_assets{state}` (todos os ativos, inclusive
-desabilitados) e `netmon_open_incidents` no PostgreSQL a cada coleta, usando a mesma transação
-de leitura das outras consultas. Esses gauges representam o banco inteiro e não se multiplicam
-pelo número de workers. Todos os estados aparecem, inclusive com valor zero. Se o banco estiver
-indisponível, a API retorna 503 com mensagem genérica. Nenhuma métrica usa IDs, nomes, alvos ou
-texto livre como label.
+Gauges representam valores que podem subir ou descer. A API calcula `netmon_assets` por estado
+(inclui desabilitados) e `netmon_open_incidents` a cada coleta do banco. São valores do banco inteiro,
+sem multiplicar pelo número de workers. Se o banco falhar, a API retorna 503. Os labels usam estados,
+tipos e códigos fixos, evitando alta cardinalidade e dados de alvos.
 
-## 12. Demonstração no Compose
+O Compose roda um serviço falso em `demo/`, fora da imagem da aplicação, usando a biblioteca padrão.
+Ele alterna respostas HTTP e recebe webhooks. Divide uma rede interna com o worker. `DEMO_SUBNET`
+define a única rede privada liberada ao worker no Compose. Banco, API, Prometheus e Grafana ficam
+fora dela. Se a sub-rede colidir com outra rede local, o operador pode trocar a variável.
+`ALLOWED_PRIVATE_NETWORKS` do ambiente vale para a API no Compose.
 
-O serviço falso alterna sozinho entre saudável e com erro, usa só a biblioteca padrão e fica em
-`demo/`, fora da aplicação e da imagem dela. Ele e o worker dividem uma rede interna com sub-rede
-fixa (`DEMO_SUBNET`), a única que o worker recebe em `ALLOWED_PRIVATE_NETWORKS`. Banco, API,
-Prometheus e Grafana ficam fora dela, então um ativo apontado para eles continua recusado. O custo
-é que a sub-rede pode colidir com uma rede da máquina; nesse caso, basta trocar a variável. No
-Compose, `ALLOWED_PRIVATE_NETWORKS` do ambiente vale só para a API: o worker usa a sub-rede da
-demonstração.
-
-Os ativos de exemplo são criados pela própria API, por um serviço que roda uma vez e compara
-nomes antes de criar. O Prometheus descobre as réplicas do worker pelo DNS do Compose. Não há
-alertas nem Alertmanager. O cenário automatizado (`make scenario`) fica fora do `make check` e do
-CI porque demora e depende de baixar imagens.
+O serviço `seed` cadastra pela API os exemplos com nomes ainda ausentes. O Prometheus descobre
+réplicas do worker pelo DNS do Compose, na porta interna 9100. Fora do Compose, o worker expõe suas
+métricas em `WORKER_METRICS_PORT` em todas as interfaces, sem autenticação. O Grafana tem seis painéis
+provisionados. Não há alertas do Prometheus nem Alertmanager. `make scenario` verifica o ciclo em
+um projeto separado, incluindo dados dos painéis. Fica fora de `make check` e do CI pelo tempo e
+pelas imagens adicionais necessárias.
