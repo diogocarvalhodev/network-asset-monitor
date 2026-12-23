@@ -18,7 +18,7 @@ A primeira construção pode levar alguns minutos. As migrações rodam automati
 Em um banco novo, três ativos de exemplo são cadastrados. O serviço falso alterna sua
 resposta HTTP entre 204 e 503 a cada 60 segundos. TCP e ping continuam disponíveis.
 
-Abra o painel e acompanhe `demo-web` pela API. Após duas falhas seguidas, o ativo fica
+Acompanhe `demo-web` pela API e os totais no painel. Após duas falhas seguidas, o ativo fica
 `down` e um incidente abre. Após dois sucessos seguidos, volta a `ok` e o incidente fecha.
 
 - Grafana: <http://127.0.0.1:3000> (usuário `admin`, senha `local-example-password`).
@@ -43,7 +43,7 @@ curl.exe -H "X-API-Key: local-example-key-not-a-secret" http://127.0.0.1:8010/as
 curl.exe -H "X-API-Key: local-example-key-not-a-secret" http://127.0.0.1:8010/incidents
 ```
 
-Nos dois terminais, consulte os webhooks recebidos e, se quiser, suba um segundo worker:
+Em Bash ou PowerShell, consulte os webhooks recebidos e, se quiser, suba um segundo worker:
 
 ```sh
 docker compose logs --tail 50 fake
@@ -51,6 +51,7 @@ docker compose up -d --wait --scale worker=2
 ```
 
 Encerre com `docker compose down`. Os dados ficam no volume do PostgreSQL.
+Com `--volumes`, o comando apaga também os dados.
 
 ## O que ele faz
 
@@ -103,7 +104,7 @@ Remove os recursos do cenário ao terminar. Requer Docker, Compose, uv e GNU Mak
 - Uma checagem pode se repetir após o vencimento do lease. O resultado de uma tentativa vencida é descartado.
 - O webhook é de melhor esforço. Uma fila cheia, falha de entrega ou saída do worker pode perder o aviso. Não há novas tentativas.
 - A tabela `check_result` cresce a cada resultado aplicado, sem limpeza automática. Excluir um ativo remove seu histórico.
-- Uma consulta DNS presa ocupa uma thread até o sistema responder. Isso pode causar timeout em outros alvos.
+- Uma consulta DNS presa ocupa uma thread até o sistema responder. Muitas consultas presas podem causar timeout em outros ativos cadastrados por nome.
 - A API usa uma única chave e o Compose serve HTTP sem TLS. `/health`, `/metrics` e a documentação são públicos. O `/health` verifica a aplicação HTTP.
 
 ## Uso de IA
