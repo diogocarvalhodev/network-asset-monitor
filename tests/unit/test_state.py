@@ -68,6 +68,22 @@ def test_thresholds(fail_threshold: int, recover_threshold: int, initial_state: 
     )
 
 
+@pytest.mark.parametrize(("fail_threshold", "recover_threshold"), [(2, 1), (3, 2), (2, 3)])
+def test_degraded_recovery(fail_threshold: int, recover_threshold: int) -> None:
+    result = Transition(State.DEGRADED, 1, 0)
+    for successes in range(1, recover_threshold + 1):
+        result = transition(
+            result.state,
+            result.fail_streak,
+            result.success_streak,
+            fail_threshold,
+            recover_threshold,
+            True,
+        )
+        expected = State.OK if successes == recover_threshold else State.DEGRADED
+        assert result == Transition(expected, 0, successes)
+
+
 @pytest.mark.parametrize("threshold", [2, 3])
 def test_alternating_results(threshold: int) -> None:
     result = Transition(State.UNKNOWN, 0, 0)
