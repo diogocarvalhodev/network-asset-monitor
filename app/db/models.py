@@ -75,6 +75,7 @@ class Incident(Base):
             unique=True,
             postgresql_where=text("closed_at IS NULL"),
         ),
+        Index("ix_incident_asset_id", "asset_id"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)

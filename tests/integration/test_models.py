@@ -148,6 +148,8 @@ def test_indexes_and_timestamp_types(database: Engine) -> None:
     assert queue["dialect_options"]["postgresql_where"] == "enabled"
     indexes = {index["name"]: index for index in inspector.get_indexes("check_result")}
     assert indexes["ix_check_result_asset_at"]["column_names"] == ["asset_id", "at"]
+    indexes = {index["name"]: index for index in inspector.get_indexes("incident")}
+    assert indexes["ix_incident_asset_id"]["column_names"] == ["asset_id"]
     for table, columns in {
         "asset": ("next_check_at", "lease_until"),
         "check_result": ("at",),
