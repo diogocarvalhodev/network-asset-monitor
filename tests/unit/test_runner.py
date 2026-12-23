@@ -1,10 +1,11 @@
 import asyncio
+import gc
 import socket
 import ssl
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import httpx
 import pytest
@@ -404,6 +405,44 @@ async def test_tls_handshake_and_response_timeout(scheme: str) -> None:
         outcome = await runner().run(CheckKind.HTTP, f"{scheme}://{NAME}:{port}/", 200)
 
     assert outcome == failed(CheckError.TIMEOUT)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("scheme", ["http", "https"])
+async def test_connection_is_closed_on_timeout_or_cancellation(scheme: str, cancel: bool) -> None:
+    received: list[bytes] = []
+    contacted, closed = asyncio.Event(), asyncio.Event()
+
+    async def peer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        received.append(await reader.read(1))
+        contacted.set()
+        with suppress(ConnectionError):
+            await reader.read()  # Returns at EOF.
+        closed.set()
+        writer.close()
+
+    gc.disable()  # The check itself must close the connection, not the garbage collector.
+    try:
+        async with serve(peer) as port:
+            target = f"{scheme}://{NAME}:{port}/"
+            started = time.perf_counter()
+            task = asyncio.create_task(
+                runner().run(CheckKind.HTTP, target, 10000 if cancel else 500)
+            )
+            await asyncio.wait_for(contacted.wait(), 5)
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                assert await task == failed(CheckError.TIMEOUT)
+                assert time.perf_counter() - started < 1.5
+            await asyncio.wait_for(closed.wait(), 1)
+    finally:
+        gc.enable()
+
+    # 0x16 is a TLS handshake record: the check stopped after sending its ClientHello.
+    assert received == [b"\x16" if scheme == "https" else b"G"]
 
 
 async def test_timeout_is_total_even_if_the_server_keeps_sending() -> None:
