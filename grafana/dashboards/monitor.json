@@ -42,6 +42,10 @@
                   "mode": "fixed",
                   "fixedColor": "green"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Normal"
               }
             ]
           },
@@ -72,6 +76,10 @@
                     }
                   ]
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Instável"
               }
             ]
           },
@@ -102,6 +110,10 @@
                     }
                   ]
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Fora do ar"
               }
             ]
           },
@@ -132,6 +144,10 @@
                     }
                   ]
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Sem dados ainda"
               }
             ]
           }
@@ -204,7 +220,7 @@
           },
           "refId": "A",
           "expr": "sum(netmon_open_incidents)",
-          "legendFormat": "abertos",
+          "legendFormat": "Abertos",
           "instant": true,
           "range": false
         }
@@ -250,6 +266,10 @@
                   "mode": "fixed",
                   "fixedColor": "green"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Sucesso"
               }
             ]
           },
@@ -265,6 +285,10 @@
                   "mode": "fixed",
                   "fixedColor": "red"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Falha"
               }
             ]
           }
@@ -303,7 +327,44 @@
           "unit": "s",
           "min": 0
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "http"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "HTTP"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "tcp"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "TCP"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ping"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Ping"
+              }
+            ]
+          }
+        ]
       },
       "targets": [
         {
@@ -349,7 +410,7 @@
           },
           "refId": "A",
           "expr": "sum(increase(netmon_discarded_results_total[5m]))",
-          "legendFormat": "descartados",
+          "legendFormat": "Descartados",
           "instant": false,
           "range": true
         }
@@ -388,6 +449,10 @@
                   "mode": "fixed",
                   "fixedColor": "green"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Entregue"
               }
             ]
           },
@@ -403,6 +468,10 @@
                   "mode": "fixed",
                   "fixedColor": "orange"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Fila cheia"
               }
             ]
           },
@@ -418,6 +487,10 @@
                   "mode": "fixed",
                   "fixedColor": "purple"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Encerramento do worker"
               }
             ]
           },
@@ -433,6 +506,10 @@
                   "mode": "fixed",
                   "fixedColor": "dark-red"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Erro inesperado"
               }
             ]
           },
@@ -448,6 +525,10 @@
                   "mode": "fixed",
                   "fixedColor": "red"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Endereço bloqueado"
               }
             ]
           },
@@ -463,6 +544,10 @@
                   "mode": "fixed",
                   "fixedColor": "yellow"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Erro de DNS"
               }
             ]
           },
@@ -478,6 +563,10 @@
                   "mode": "fixed",
                   "fixedColor": "dark-orange"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Tempo esgotado"
               }
             ]
           },
@@ -493,6 +582,10 @@
                   "mode": "fixed",
                   "fixedColor": "blue"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Falha de conexão"
               }
             ]
           },
@@ -508,6 +601,10 @@
                   "mode": "fixed",
                   "fixedColor": "dark-purple"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Erro de TLS"
               }
             ]
           },
@@ -523,6 +620,10 @@
                   "mode": "fixed",
                   "fixedColor": "light-red"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Status HTTP de erro"
               }
             ]
           },
@@ -538,6 +639,10 @@
                   "mode": "fixed",
                   "fixedColor": "dark-blue"
                 }
+              },
+              {
+                "id": "displayName",
+                "value": "Resposta HTTP inválida"
               }
             ]
           }

@@ -20,6 +20,8 @@ resposta HTTP entre 204 e 503 a cada 60 segundos. TCP e ping continuam disponív
 
 Acompanhe `demo-web` pela API e os totais no painel. Após duas falhas seguidas, o ativo fica
 `down` e um incidente abre. Após dois sucessos seguidos, volta a `ok` e o incidente fecha.
+No painel, os estados `ok`, `degraded`, `down` e `unknown` da API aparecem como
+Normal, Instável, Fora do ar e Sem dados ainda.
 
 - Grafana: <http://127.0.0.1:3000> (usuário `admin`, senha `local-example-password`).
 - Prometheus: <http://127.0.0.1:9090>.

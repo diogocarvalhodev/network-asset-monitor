@@ -7,6 +7,8 @@ from urllib.error import HTTPError
 
 import pytest
 
+from app.checks.policy import CheckKind
+from app.domain.state import State
 from app.worker.metrics import WorkerMetrics
 from scripts.scenario import verify_grafana
 
@@ -99,6 +101,28 @@ def test_every_webhook_result_has_its_own_color_and_only_success_is_green() -> N
     assert colors.keys() == results
     assert [name for name, color in colors.items() if "green" in color] == ["success"]
     assert len(set(colors.values())) == len(colors)
+
+
+def metric_results(name: str) -> set[str]:
+    metrics = getattr(WorkerMetrics(), name).collect()
+    return {sample.labels["result"] for metric in metrics for sample in metric.samples}
+
+
+@pytest.mark.parametrize(
+    "panel_id,values",
+    [
+        (1, {state.value for state in State}),
+        (3, metric_results("checks")),
+        (4, {kind.value for kind in CheckKind}),
+        (6, metric_results("webhooks")),
+    ],
+    ids=["states", "check results", "check kinds", "webhook results"],
+)
+def test_every_series_has_its_own_display_name(panel_id: int, values: set[str]) -> None:
+    names = {series: props.get("displayName") for series, props in overrides(panel_id).items()}
+    assert names.keys() == values
+    assert all(names.values())
+    assert len(set(names.values())) == len(names)
 
 
 def test_current_state_panels_use_instant_queries() -> None:
