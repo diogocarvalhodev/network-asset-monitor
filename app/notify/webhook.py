@@ -34,7 +34,11 @@ class WebhookResolver:
             infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
             return [str(info[4][0]) for info in infos]
 
-        future = loop.run_in_executor(self._executor, lookup)
+        try:
+            future = loop.run_in_executor(self._executor, lookup)
+        except BaseException:
+            self._slots.release()
+            raise
 
         def release(done: asyncio.Future[list[str]]) -> None:
             # A timed-out DNS call retains its slot until the system resolver returns.

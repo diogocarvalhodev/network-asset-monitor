@@ -1,10 +1,12 @@
 import asyncio
 import logging
 import os
+import socket
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from threading import Event
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -12,11 +14,13 @@ import pytest
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.checks.policy import CheckKind
 from app.checks.result import CheckOutcome
 from app.checks.runner import CheckRunner
 from app.db.queue import ApplyResult, Claim, IncidentEvent
 from app.notify import webhook
 from app.notify.webhook import Notifier, WebhookSender
+from app.worker import __main__ as entry
 from app.worker import loop
 from app.worker.metrics import WorkerMetrics
 
@@ -186,6 +190,59 @@ entry.main()
     assert "stopped" in result.stdout
     assert "asset_id=1 code=ok" in result.stderr
     assert "synthetic" not in result.stderr
+
+
+def test_entrypoint_enables_webhook_with_isolated_dns_executor(monkeypatch):
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql+psycopg://demo:demo_password@localhost:5432/netmon"
+    )
+    monkeypatch.setenv("ALLOWED_PRIVATE_NETWORKS", "10.20.0.0/24")
+    monkeypatch.setenv("WORKER_CONCURRENCY", "1")
+    monkeypatch.setenv("WORKER_POLL_INTERVAL_S", "1")
+    monkeypatch.setenv("WORKER_METRICS_PORT", "9100")
+    monkeypatch.setenv("WEBHOOK_URL", "http://webhook.example/")
+    monkeypatch.setattr(entry, "start_http_server", Mock(return_value=(Mock(), Mock())))
+    monkeypatch.setattr(entry.signal, "signal", Mock())
+    post = AsyncMock(return_value=None)
+    monkeypatch.setattr(webhook, "pinned_http", post)
+
+    async def observe_worker(
+        engine, runner, concurrency, poll_interval_s, stop, database_executor, metrics, notifier
+    ):
+        assert isinstance(notifier, Notifier)
+        running_loop = asyncio.get_running_loop()
+        running_loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        started, release = asyncio.Event(), Event()
+
+        def lookup(host, *args, **kwargs):
+            if host == "webhook.example":
+                running_loop.call_soon_threadsafe(started.set)
+                assert release.wait(5)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("10.20.0.1", 0))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", lookup)
+        monkeypatch.setattr(runner, "_attempt", AsyncMock(return_value=None))
+        notification = IncidentEvent(
+            "incident.opened", 1, 1, "synthetic", datetime(2000, 1, 1, tzinfo=UTC), "timeout"
+        )
+        notifier.start()
+        notifier.enqueue(notification)
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            check = await runner.run(CheckKind.HTTP, "http://check.example/", 1000)
+            assert check.success
+            post.assert_not_awaited()
+        finally:
+            release.set()
+            await notifier.close(running_loop.time() + 2)
+
+        post.assert_awaited_once()
+        assert (
+            metrics.registry.get_sample_value("netmon_webhooks_total", {"result": "success"}) == 1
+        )
+
+    monkeypatch.setattr(entry, "run_worker", observe_worker)
+    entry.main()
 
 
 @pytest.mark.parametrize("blocked_pool", ["default", "database", "webhook"])

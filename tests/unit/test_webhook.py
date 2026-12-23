@@ -208,6 +208,25 @@ async def test_dns_timeout_is_included(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_webhook_dns_can_retry_after_executor_submission_fails(monkeypatch):
+    monkeypatch.setattr(webhook, "WEBHOOK_CONCURRENCY", 1)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        Mock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 0))]),
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        resolver = WebhookResolver(executor)
+        failure = RuntimeError("synthetic executor failure")
+        with monkeypatch.context() as patch:
+            patch.setattr(executor, "submit", Mock(side_effect=failure))
+            with pytest.raises(RuntimeError) as rejected:
+                await resolver(NAME)
+        assert rejected.value is failure
+        assert await asyncio.wait_for(resolver(NAME), 1) == ["127.0.0.1"]
+
+
+@pytest.mark.anyio
 async def test_webhook_dns_does_not_use_check_executor(monkeypatch):
     loop = asyncio.get_running_loop()
     release = Event()
@@ -239,6 +258,8 @@ async def test_webhook_dns_does_not_use_check_executor(monkeypatch):
             assert await asyncio.wait_for(loop.getaddrinfo("check.example", 80), 2)
         finally:
             release.set()
+        # The timed-out lookup releases its slot when the thread actually returns.
+        assert await asyncio.wait_for(resolver("check.example"), 1) == ["127.0.0.1"]
 
 
 @pytest.mark.anyio
@@ -270,6 +291,24 @@ async def test_bounded_queue_concurrency_and_shutdown(monkeypatch, caplog):
     assert cancelled.is_set()
     hook.send.assert_awaited_once()
     assert metrics.registry.get_sample_value("netmon_webhooks_total", {"result": "shutdown"}) == 3
+
+
+@pytest.mark.anyio
+async def test_consumer_delivers_next_event_after_unexpected_error(monkeypatch, caplog):
+    monkeypatch.setattr(webhook, "WEBHOOK_CONCURRENCY", 1)
+    hook = Mock(spec=WebhookSender)
+    hook.send = AsyncMock(side_effect=[RuntimeError("synthetic sender error"), "success"])
+    metrics = WorkerMetrics()
+    notifier = Notifier(hook, metrics)
+    notifier.start()
+    notifier.enqueue(EVENT)
+    notifier.enqueue(EVENT)
+    await notifier.close(asyncio.get_running_loop().time() + 1)
+
+    assert hook.send.await_count == 2
+    assert metrics.registry.get_sample_value("netmon_webhooks_total", {"result": "unexpected"}) == 1
+    assert metrics.registry.get_sample_value("netmon_webhooks_total", {"result": "success"}) == 1
+    assert "code=webhook_unexpected" in caplog.text and "synthetic" not in caplog.text
 
 
 @pytest.mark.anyio
