@@ -25,6 +25,8 @@ aberto é garantida pelo PostgreSQL.
 
 - Índice parcial de `asset(next_check_at)` para buscar ativos habilitados com checagem vencida.
 - Índice de `check_result(asset_id, at)` para consultar o histórico de um ativo em ordem temporal.
+- Índice de `incident(asset_id)` para o delete em cascata não varrer a tabela: o índice único
+  cobre só os incidentes abertos. A listagem ordena por `id` e usa a chave primária.
 
 ## 5. Proteção contra SSRF
 
@@ -111,3 +113,22 @@ Erros de aplicação deixam o lease disponível para expirar. Ao receber SIGTERM
 encerra as buscas e dá até 15 segundos para as tarefas em andamento terminarem antes de
 cancelá-las. Há um limite total de 20 segundos para a saída do processo, inclusive durante
 o encerramento dos executores de DNS e banco, caso uma thread continue bloqueada.
+
+## 8. API com uma chave
+
+Há um operador só, então uma chave no cabeçalho `X-API-Key` basta; contas e tokens com expiração
+seriam código sem uso aqui. Ela é comparada em tempo constante e a API não sobe sem uma chave de
+pelo menos 16 caracteres. A checagem é um middleware com lista de exceções (`/health` e a
+documentação), então uma rota nova já nasce protegida. O tráfego é HTTP puro: fora da máquina
+local, a chave só é segura atrás de TLS.
+
+Os erros não devolvem a entrada recebida. Um alvo recusado responde 422 com um código fixo. O
+cadastro só confere o que dispensa DNS; a decisão final continua sendo a do worker, na conexão.
+
+## 9. Mudança de ativo com checagem em andamento
+
+`PATCH` e `DELETE` travam a mesma linha que o worker trava para aplicar um resultado, então um
+acontece depois do outro. Desativar ou trocar `kind`/`target` volta a `unknown`, apaga o claim e
+fecha o incidente aberto na mesma transação: o resultado atrasado não encontra o token e é
+descartado. Mudar nome, intervalo, prazo ou limiares mantém o claim. Consequência: uma checagem em
+andamento grava com o prazo antigo e aplica os limiares novos.
