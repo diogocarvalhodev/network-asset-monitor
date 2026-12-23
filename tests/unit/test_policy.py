@@ -9,6 +9,7 @@ from app.checks.result import CheckError
 # Well-known public resolvers, used only as text: no test connects to them.
 PUBLIC_V4 = "8.8.8.8"
 PUBLIC_V6 = "2001:4860:4860::8888"
+ORACLE_METADATA_V6 = "fd00:c1::a9fe:a9fe"
 
 ALL_PRIVATE = tuple(
     ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
@@ -31,6 +32,7 @@ NEVER_ALLOWED = [
     "fd00:ec2::254",
     "fd20:ce::254",
     "fd00:42::42",
+    ORACLE_METADATA_V6,
     "::ffff:127.0.0.1",
     "::ffff:10.0.0.1",
     f"::ffff:{PUBLIC_V4}",
@@ -117,6 +119,14 @@ def test_one_bad_address_refuses_the_whole_target(bad: str, position: int) -> No
     answers.insert(position, bad)
 
     assert rejection(policy_answering(*answers)) is CheckError.BLOCKED_ADDRESS
+
+
+def test_metadata_inside_an_allowed_network_is_refused_as_literal_and_in_mixed_answers() -> None:
+    mixed = policy_answering("fd12:3456:789a::1", ORACLE_METADATA_V6, allowed=ALL_PRIVATE)
+
+    assert rejection(mixed) is CheckError.BLOCKED_ADDRESS
+    for policy in (TargetPolicy(), TargetPolicy(ALL_PRIVATE)):
+        assert rejection(policy, ORACLE_METADATA_V6) is CheckError.BLOCKED_ADDRESS
 
 
 @pytest.mark.parametrize("answers", [(), ("not-an-address",)])

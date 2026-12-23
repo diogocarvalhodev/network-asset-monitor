@@ -24,6 +24,7 @@ NEVER_ALLOWED = tuple(
         "168.63.129.16/32",  # Azure
         "fd00:ec2::/32",  # AWS
         "fd20:ce::254/128",  # Google Cloud
+        "fd00:c1::a9fe:a9fe/128",  # Oracle Cloud
         "fd00:42::42/128",  # Scaleway
         # IPv6 ranges that can carry an IPv4 address inside.
         "::ffff:0:0/96",  # IPv4-mapped
