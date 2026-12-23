@@ -122,8 +122,16 @@ pelo menos 16 caracteres. A checagem é um middleware com lista de exceções (`
 documentação), então uma rota nova já nasce protegida. O tráfego é HTTP puro: fora da máquina
 local, a chave só é segura atrás de TLS.
 
-Os erros não devolvem a entrada recebida. Um alvo recusado responde 422 com um código fixo. O
-cadastro só confere o que dispensa DNS; a decisão final continua sendo a do worker, na conexão.
+Os erros não devolvem a entrada recebida. No 422, `loc` repete só nomes de campos conhecidos e
+índices (nome desconhecido vira `<unknown>`) e `msg` é um texto fixo. Um alvo recusado responde
+422 com um código fixo. O cadastro só confere o que dispensa DNS; a decisão final continua sendo a
+do worker, na conexão.
+
+O log de acesso do Uvicorn é desligado pela própria aplicação ao subir, em qualquer forma de
+iniciá-la, porque a URL pode trazer uma chave ou um alvo que o cliente pôs no lugar errado, mesmo
+sem autenticação. Não há log substituto: perde-se o registro de quem chamou o quê. A garantia vale
+para esta aplicação nas configurações normais; o nível `trace` do Uvicorn registra detalhes de
+cada requisição e um proxy na frente tem o próprio log, que precisa ser configurado à parte.
 
 ## 9. Mudança de ativo com checagem em andamento
 
