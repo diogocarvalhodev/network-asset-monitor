@@ -20,6 +20,7 @@ services:
     command: ["sh", "-c", "/app/.venv/bin/alembic upgrade head && exec /app/.venv/bin/uvicorn app.api.main:app --host 0.0.0.0 --port 8000"]
     environment:
       DATABASE_URL: postgresql+psycopg://demo:demo_password@db:5432/netmon
+      ALLOWED_PRIVATE_NETWORKS: ${ALLOWED_PRIVATE_NETWORKS:-}
     depends_on:
       db:
         condition: service_healthy
@@ -34,5 +35,17 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+  worker:
+    build: .
+    command: ["/app/.venv/bin/python", "-m", "app.worker"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://demo:demo_password@db:5432/netmon
+      ALLOWED_PRIVATE_NETWORKS: ${ALLOWED_PRIVATE_NETWORKS:-}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-8}
+      WORKER_POLL_INTERVAL_S: ${WORKER_POLL_INTERVAL_S:-1}
+    depends_on:
+      api:
+        condition: service_healthy
+    stop_grace_period: 25s
 volumes:
   postgres_data:

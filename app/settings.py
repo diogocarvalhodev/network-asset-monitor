@@ -11,6 +11,24 @@ def database_url() -> str:
     return os.environ["DATABASE_URL"]
 
 
+def _bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError:
+        value = 0
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
+    return value
+
+
+def worker_concurrency() -> int:
+    return _bounded_int("WORKER_CONCURRENCY", 8, 1, 32)
+
+
+def worker_poll_interval_s() -> int:
+    return _bounded_int("WORKER_POLL_INTERVAL_S", 1, 1, 60)
+
+
 def allowed_private_networks() -> tuple[IPNetwork, ...]:
     """Private networks the operator lets checks reach. Raises ValueError if misconfigured."""
     value = os.environ.get("ALLOWED_PRIVATE_NETWORKS", "").strip()

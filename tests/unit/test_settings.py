@@ -5,7 +5,7 @@ from ipaddress import ip_network
 
 import pytest
 
-from app.settings import allowed_private_networks
+from app.settings import allowed_private_networks, worker_concurrency, worker_poll_interval_s
 
 
 @pytest.mark.parametrize("value", [None, "", "  "])
@@ -59,5 +59,41 @@ def test_invalid_value_prevents_startup() -> None:
         text=True,
     )
 
+    assert result.returncode != 0
+    assert "ALLOWED_PRIVATE_NETWORKS" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("name", "read", "default", "maximum"),
+    [
+        ("WORKER_CONCURRENCY", worker_concurrency, 8, 32),
+        ("WORKER_POLL_INTERVAL_S", worker_poll_interval_s, 1, 60),
+    ],
+)
+def test_worker_settings(monkeypatch, name, read, default, maximum):
+    monkeypatch.delenv(name, raising=False)
+    assert read() == default
+    for value in (1, maximum):
+        monkeypatch.setenv(name, str(value))
+        assert read() == value
+    for value in ("0", "-1", str(maximum + 1), "1.5", "nan", ""):
+        monkeypatch.setenv(name, value)
+        with pytest.raises(ValueError, match=name):
+            read()
+
+
+def test_worker_prevents_startup_with_invalid_network_policy() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "app.worker"],
+        env=os.environ
+        | {
+            "ALLOWED_PRIVATE_NETWORKS": "0.0.0.0/0",
+            "WORKER_CONCURRENCY": "8",
+            "WORKER_POLL_INTERVAL_S": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
     assert result.returncode != 0
     assert "ALLOWED_PRIVATE_NETWORKS" in result.stderr
