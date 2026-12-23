@@ -70,3 +70,31 @@ liberados, e não existe opção para desligar a proteção.
 O ping é o binário do sistema, chamado com lista de argumentos, sem shell e só com o IP validado.
 Abrir socket ICMP no Python exigiria mais código e, em geral, mais permissão. Na imagem ele roda
 como usuário comum. No timeout ou no cancelamento, o processo é encerrado.
+
+## 7. PostgreSQL como fila e lease
+
+O próprio cadastro indica quando cada ativo deve ser checado. Isso permite começar com um banco,
+sem operar um broker e sem coordenar dois sistemas para agendar e gravar o resultado. Se a fila
+passar a disputar recursos com as consultas ou exigir roteamento e prioridades mais elaboradas,
+vale medir a carga e considerar um broker.
+
+Cada worker busca apenas o número de ativos para o qual tem vagas livres. A transação usa
+`FOR UPDATE SKIP LOCKED` para pular linhas que outro worker já travou, por ordem de atraso.
+Grava um token UUID novo e um lease de 30 segundos e confirma a transação. A checagem de rede
+tem prazo máximo de 10 segundos e acontece fora do banco, sem manter a trava.
+
+Na aplicação, outra transação trava o ativo. Só depois da trava lê `clock_timestamp()` do
+PostgreSQL e confere se o ativo continua habilitado, com o mesmo token e lease válido. Resultado,
+estado, incidente, liberação do claim e agendamento são confirmados juntos. A próxima checagem
+é marcada pelo instante da aplicação mais o intervalo configurado, evitando rajadas após atrasos.
+Se o worker cair ou a checagem tiver um erro inesperado, outro worker pode assumir após o lease.
+A checagem pode se repetir. Um resultado atrasado ou reaplicado é descartado, e os índices únicos
+protegem também o histórico por tentativa e o incidente aberto por ativo.
+
+O loop usa `asyncio` para as checagens e `asyncio.to_thread` para o SQLAlchemy síncrono.
+`WORKER_CONCURRENCY` (1 a 32, padrão 8) limita as checagens simultâneas por processo e
+`WORKER_POLL_INTERVAL_S` (1 a 60, padrão 1) controla a pausa entre buscas. Se o banco falhar,
+o worker registra um código e volta a buscar após a pausa. Erros de aplicação deixam o lease
+disponível para expirar. Ao receber SIGTERM, o worker encerra as buscas e dá até 15 segundos
+para as tarefas em andamento terminarem antes de cancelá-las. Há um limite total de 20 segundos
+para a saída do processo, inclusive quando uma thread de DNS ou banco não responde ao cancelamento.
