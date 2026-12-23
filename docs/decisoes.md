@@ -118,7 +118,7 @@ o encerramento dos executores de DNS e banco, caso uma thread continue bloqueada
 
 Há um operador só, então uma chave no cabeçalho `X-API-Key` basta; contas e tokens com expiração
 seriam código sem uso aqui. Ela é comparada em tempo constante e a API não sobe sem uma chave de
-pelo menos 16 caracteres. A checagem é um middleware com lista de exceções (`/health` e a
+pelo menos 16 caracteres. A checagem é um middleware com lista de exceções (`/health`, `/metrics` e a
 documentação), então uma rota nova já nasce protegida. O tráfego é HTTP puro: fora da máquina
 local, a chave só é segura atrás de TLS.
 
@@ -140,3 +140,51 @@ acontece depois do outro. Desativar ou trocar `kind`/`target` volta a `unknown`,
 fecha o incidente aberto na mesma transação: o resultado atrasado não encontra o token e é
 descartado. Mudar nome, intervalo, prazo ou limiares mantém o claim. Consequência: uma checagem em
 andamento grava com o prazo antigo e aplica os limiares novos.
+
+## 10. Webhook de incidentes
+
+`WEBHOOK_URL` é opcional, vem do ambiente e é validada na inicialização do worker. A validação de
+DNS acontece a cada aviso, com a mesma política e conexão HTTP por IP validado das checagens.
+O nome original continua no cabeçalho Host e na validação TLS. Todos os endereços da resposta
+DNS precisam ser permitidos. Usa-se o primeiro deles para uma única tentativa de POST, sem
+redirect, proxy ou leitura do corpo de resposta.
+O prazo de 5 segundos inclui DNS, conexão e recebimento dos cabeçalhos. Só 2xx conta como sucesso.
+
+Após confirmar a transação, o resultado da aplicação traz os dados do incidente aberto ou
+recuperado. O worker coloca o evento em uma fila de memória (64 avisos pendentes por processo),
+atendida por dois consumidores que não ocupam vagas de checagem. Uma fila cheia descarta o
+evento imediatamente. O JSON leva o tipo do evento, os IDs do incidente e do ativo, o nome do
+ativo, a data UTC da transição e o código do motivo. O motivo de recuperação é `recovered`.
+O alvo não integra o JSON. O fechamento administrativo via API não produz aviso.
+
+O aviso é de melhor esforço. Pode se perder por fila cheia, falha de DNS ou conexão, recusa
+da política, timeout, resposta diferente de 2xx, erro inesperado ou saída do processo.
+O destinatário pode ter recebido um evento cujo prazo expirou antes da resposta. Dois
+consumidores podem entregar eventos fora da ordem de aplicação. Não há persistência,
+confirmação de entrega ou nova tentativa. Um resultado descartado pelo lease não produz aviso.
+Uma aplicação que termina após a drenagem pode confirmar o incidente sem aviso nem métrica.
+
+As consultas de DNS do webhook têm executor exclusivo de duas threads. Mesmo após timeout,
+cada consulta retém sua vaga até o retorno do resolvedor do sistema. Isso limita o trabalho
+pendente e evita disputar o executor das checagens. Ao encerrar, o worker dá o mesmo prazo de
+15 segundos às checagens e aos avisos. Os eventos restantes são descartados e registrados.
+O watchdog de 20 segundos também cobre o encerramento do executor do webhook.
+
+## 11. Métricas
+
+Cada processo worker mantém seu próprio registro Prometheus, exposto em `WORKER_METRICS_PORT`
+(padrão 9100). No Compose, a porta é acessível pela rede interna, sem publicação no host.
+
+- `netmon_checks_total{kind,result}` conta os resultados de checagem após a tentativa de
+  aplicação (inclusive descartes e falhas de aplicação), com resultado `success` ou `failure`.
+  `netmon_check_duration_seconds{kind}` mede o tempo da checagem, incluindo DNS, sem o banco.
+- `netmon_discarded_results_total` conta os descartes pela fila.
+- `netmon_webhooks_total{result}` conta os resultados dos avisos, inclusive perdas por fila
+  cheia e encerramento. Os valores dos labels são códigos fixos.
+
+`GET /metrics` da API é público e calcula `netmon_assets{state}` (todos os ativos, inclusive
+desabilitados) e `netmon_open_incidents` no PostgreSQL a cada coleta, usando a mesma transação
+de leitura das outras consultas. Esses gauges representam o banco inteiro e não se multiplicam
+pelo número de workers. Todos os estados aparecem, inclusive com valor zero. Se o banco estiver
+indisponível, a API retorna 503 com mensagem genérica. Nenhuma métrica usa IDs, nomes, alvos ou
+texto livre como label.
