@@ -58,37 +58,7 @@ class CheckRunner:
         return await self._tcp(address, target.port)
 
     async def _http(self, url: httpx.URL, address: IPAddress) -> CheckError | None:
-        # The URL carries the validated IP, so nothing is left to resolve. Host and SNI (which
-        # is also the name the certificate is verified against) keep the original name.
-        connections: list[Any] = []
-
-        async def keep_connection(event: str, info: dict[str, Any]) -> None:
-            if event == "connection.connect_tcp.complete":
-                connections.append(info["return_value"])
-
-        try:
-            async with httpx.AsyncClient(
-                verify=self._ssl_context, trust_env=False, follow_redirects=False, timeout=None
-            ) as client:
-                async with client.stream(
-                    "GET",
-                    url.copy_with(host=str(address)),
-                    headers={"Host": url.netloc.decode("ascii")},
-                    extensions={
-                        "sni_hostname": url.raw_host.decode("ascii"),
-                        "trace": keep_connection,
-                    },
-                ) as response:
-                    return None if response.is_success else CheckError.HTTP_STATUS
-        except httpx.ConnectError as error:
-            return CheckError.TLS_ERROR if _is_tls(error) else CheckError.CONNECT_ERROR
-        except httpx.HTTPError:
-            return CheckError.HTTP_PROTOCOL
-        finally:
-            # httpx leaves the socket open when it is cancelled during the TLS handshake.
-            # Closing aborts the socket at once, and closing it twice is harmless.
-            for connection in connections:
-                await connection.aclose()
+        return await pinned_http(url, address, self._ssl_context)
 
     async def _tcp(self, address: IPAddress, port: int | None) -> CheckError | None:
         try:
@@ -117,6 +87,47 @@ class CheckRunner:
                 with suppress(ProcessLookupError):
                     process.kill()
                 await process.wait()
+
+
+async def pinned_http(
+    url: httpx.URL,
+    address: IPAddress,
+    ssl_context: ssl.SSLContext,
+    method: str = "GET",
+    payload: dict[str, object] | None = None,
+) -> CheckError | None:
+    # The URL carries the validated IP, so nothing is left to resolve. Host and SNI (which
+    # is also the name the certificate is verified against) keep the original name.
+    connections: list[Any] = []
+
+    async def keep_connection(event: str, info: dict[str, Any]) -> None:
+        if event == "connection.connect_tcp.complete":
+            connections.append(info["return_value"])
+
+    try:
+        async with httpx.AsyncClient(
+            verify=ssl_context, trust_env=False, follow_redirects=False, timeout=None
+        ) as client:
+            async with client.stream(
+                method,
+                url.copy_with(host=str(address)),
+                headers={"Host": url.netloc.decode("ascii")},
+                json=payload,
+                extensions={
+                    "sni_hostname": url.raw_host.decode("ascii"),
+                    "trace": keep_connection,
+                },
+            ) as response:
+                return None if response.is_success else CheckError.HTTP_STATUS
+    except httpx.ConnectError as error:
+        return CheckError.TLS_ERROR if _is_tls(error) else CheckError.CONNECT_ERROR
+    except httpx.HTTPError:
+        return CheckError.HTTP_PROTOCOL
+    finally:
+        # httpx leaves the socket open when it is cancelled during the TLS handshake.
+        # Closing aborts the socket at once, and closing it twice is harmless.
+        for connection in connections:
+            await connection.aclose()
 
 
 def _is_tls(error: BaseException | None) -> bool:
