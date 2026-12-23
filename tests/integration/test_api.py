@@ -209,6 +209,25 @@ def test_invalid_input(client: TestClient, database: Engine, change: dict) -> No
     assert client.get("/assets").json()["total"] == 1
 
 
+@pytest.mark.parametrize("marker", [KEY, "https://synthetic-marker.invalid/private"])
+def test_errors_never_repeat_the_input(client: TestClient, database: Engine, marker: str) -> None:
+    asset_id = add_asset(database)
+    path = f"/assets/{asset_id}"
+    unknown_field = ["body", "<unknown>"]
+    for method, url, payload, loc in (
+        ("POST", "/assets", NEW_ASSET | {marker: 1}, unknown_field),
+        ("PATCH", path, {marker: 1}, unknown_field),
+        ("POST", "/assets", NEW_ASSET | {"kind": marker}, ["body", "kind"]),
+        ("PATCH", path, {"interval_s": marker}, ["body", "interval_s"]),
+        ("GET", f"/incidents?status={marker}", None, ["query", "status"]),
+        ("GET", f"/assets?page={marker}", None, ["query", "page"]),
+    ):
+        response = client.request(method, url, json=payload)
+        assert response.status_code == 422, (method, url)
+        assert marker not in response.text
+        assert [item["loc"] for item in response.json()["detail"]] == [loc]
+
+
 @pytest.mark.parametrize("field", list(NEW_ASSET))
 def test_missing_and_null_fields(client: TestClient, database: Engine, field: str) -> None:
     asset_id = add_asset(database)

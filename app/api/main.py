@@ -10,7 +10,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.routes import API_KEY_HEADER, router
-from app.api.schemas import Health
+from app.api.schemas import AssetCreate, AssetPatch, Health
 from app.checks.policy import TargetPolicy, TargetRejected
 from app.settings import allowed_private_networks, api_key, database_url
 
@@ -21,6 +21,12 @@ allowed_private_networks()
 
 # Everything else requires the key, including routes added later.
 PUBLIC_PATHS = frozenset({"/health", "/docs", "/docs/oauth2-redirect", "/openapi.json"})
+# The only names an error location may repeat. Any other one was written by the client.
+KNOWN_LOCATIONS = frozenset(
+    {"body", "path", "query", "asset_id", "page", "size", "status"}
+    | AssetCreate.model_fields.keys()
+    | AssetPatch.model_fields.keys()
+)
 
 
 @asynccontextmanager
@@ -74,7 +80,7 @@ def invalid_request(request: Request, error: RequestValidationError) -> JSONResp
     detail = [
         {
             "loc": [
-                part.encode(errors="replace").decode() if isinstance(part, str) else part
+                part if isinstance(part, int) or part in KNOWN_LOCATIONS else "<unknown>"
                 for part in item["loc"]
             ],
             "type": item["type"],
