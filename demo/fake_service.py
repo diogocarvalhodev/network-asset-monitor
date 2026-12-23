@@ -6,16 +6,36 @@ import signal
 import sys
 import time
 from collections.abc import Callable
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 PORT = 8080
 MAX_BODY = 4096
-EVENT_FIELDS = ("event", "incident_id", "asset_id", "asset_name", "reason")
+# The payload sent by app/notify/webhook.py.
+EVENTS = ("incident.opened", "incident.recovered")
+ID_FIELDS = ("incident_id", "asset_id")
+TEXT_FIELDS = ("asset_name", "at", "reason")
 
 
 def healthy(elapsed_s: float, cycle_s: int) -> bool:
     """Healthy during the first cycle, failing during the second, and so on."""
     return int(elapsed_s // cycle_s) % 2 == 0
+
+
+def parse_event(raw: bytes) -> dict[str, Any]:
+    """Return the event of a webhook, raising if it does not follow the contract."""
+    body = json.loads(raw)
+    event = {field: body[field] for field in ("event", *ID_FIELDS, *TEXT_FIELDS)}
+    if (
+        event["event"] not in EVENTS
+        # bool is a subclass of int, so compare the exact type.
+        or any(type(event[field]) is not int for field in ID_FIELDS)
+        or any(not isinstance(event[field], str) for field in TEXT_FIELDS)
+        or datetime.fromisoformat(event["at"]).tzinfo is None
+    ):
+        raise ValueError
+    return event
 
 
 def log(message: str) -> None:
@@ -48,9 +68,9 @@ def make_server(
                 length = int(self.headers.get("Content-Length", ""))
                 if not 0 < length <= MAX_BODY:
                     raise ValueError
-                body = json.loads(self.rfile.read(length))
-                event = {field: body[field] for field in EVENT_FIELDS}
-            except (ValueError, KeyError, TypeError):
+                event = parse_event(self.rfile.read(length))
+            # RecursionError: deeply nested JSON fits within the size limit.
+            except (ValueError, KeyError, TypeError, RecursionError):
                 self._reply(400)
                 return
             log(f"webhook received {json.dumps(event)}")

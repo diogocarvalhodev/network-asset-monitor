@@ -62,19 +62,30 @@ def test_health_follows_the_cycle_and_ready_does_not(base_url: str, clock: Clock
     assert status(f"{base_url}/other") == 404
 
 
-def test_webhook_is_logged(base_url: str, capsys: pytest.CaptureFixture[str]) -> None:
-    event = {
+def event(**changes: Any) -> dict[str, Any]:
+    return {
         "event": "incident.opened",
         "incident_id": 1,
         "asset_id": 2,
         "asset_name": "demo-web",
+        "at": "2026-01-01T12:00:00+00:00",
         "reason": "http_status",
+        **changes,
     }
-    assert status(f"{base_url}/webhook", json.dumps(event).encode()) == 204
-    assert capsys.readouterr().out == f"webhook received {json.dumps(event)}\n"
 
 
-@pytest.mark.parametrize("body", [b"", b"not json", b"[]", b"{}", b"x" * 5000])
+@pytest.mark.parametrize(
+    "body", [event(), event(event="incident.recovered", reason="recovered")], ids=str
+)
+def test_webhook_is_logged(
+    base_url: str, body: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert status(f"{base_url}/webhook", json.dumps(body).encode()) == 204
+    line = capsys.readouterr().out.removeprefix("webhook received ")
+    assert json.loads(line) == body
+
+
+@pytest.mark.parametrize("body", [b"", b"not json", b"[]", b"{}", b"[" * 4000, b"x" * 5000])
 def test_invalid_webhook_is_refused_without_a_log(
     base_url: str, body: bytes, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -83,6 +94,32 @@ def test_invalid_webhook_is_refused_without_a_log(
         assert status(f"{base_url}/webhook", body) == 400
     except ConnectionError:
         assert len(body) > 4096
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"event": []},
+        {"event": "incident.closed"},
+        {"incident_id": None},
+        {"incident_id": True},
+        {"incident_id": "1"},
+        {"asset_id": {}},
+        {"asset_id": 2.5},
+        {"asset_name": 9},
+        {"at": None},
+        {"at": "yesterday"},
+        {"at": "2026-01-01T12:00:00"},
+        {"reason": False},
+        {"reason": None},
+    ],
+    ids=str,
+)
+def test_webhook_with_a_wrong_value_is_refused_without_a_log(
+    base_url: str, changes: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert status(f"{base_url}/webhook", json.dumps(event(**changes)).encode()) == 400
     assert capsys.readouterr().out == ""
 
 
