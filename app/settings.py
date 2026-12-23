@@ -11,6 +11,16 @@ def database_url() -> str:
     return os.environ["DATABASE_URL"]
 
 
+def api_key() -> str:
+    """The key clients send in X-API-Key. Raises ValueError without echoing it."""
+    value = os.environ.get("API_KEY", "")
+    if len(value) < 16 or value != value.strip() or not (value.isascii() and value.isprintable()):
+        raise ValueError(
+            "API_KEY must have at least 16 printable ASCII characters, without surrounding spaces"
+        )
+    return value
+
+
 def _bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
     try:
         value = int(os.environ.get(name, str(default)))

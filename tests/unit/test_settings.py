@@ -5,7 +5,12 @@ from ipaddress import ip_network
 
 import pytest
 
-from app.settings import allowed_private_networks, worker_concurrency, worker_poll_interval_s
+from app.settings import (
+    allowed_private_networks,
+    api_key,
+    worker_concurrency,
+    worker_poll_interval_s,
+)
 
 
 @pytest.mark.parametrize("value", [None, "", "  "])
@@ -97,3 +102,23 @@ def test_worker_prevents_startup_with_invalid_network_policy() -> None:
     )
     assert result.returncode != 0
     assert "ALLOWED_PRIVATE_NETWORKS" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "value", ["", "x" * 15, " " + "x" * 16, "x" * 16 + "\n", "chave-inválida-000000"]
+)
+def test_refuses_weak_api_key_without_echoing_it(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("API_KEY", value)
+
+    with pytest.raises(ValueError) as error:
+        api_key()
+
+    assert not value or value not in str(error.value)
+
+
+def test_reads_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("API_KEY", "x" * 16)
+
+    assert api_key() == "x" * 16
