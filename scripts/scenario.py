@@ -5,6 +5,7 @@ Uses a short cycle, ephemeral host ports and its own subnet, so it can run next 
 """
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -20,6 +21,14 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 CYCLE_S = 10
+PANELS = {
+    "Ativos por estado",
+    "Incidentes abertos",
+    "Checagens por resultado (por segundo)",
+    "Duração das checagens (p95)",
+    "Resultados descartados (aprox., últimos 5 min)",
+    "Webhooks por resultado (aprox., últimos 5 min)",
+}
 API_KEY = "local-scenario-key-not-a-secret"
 GRAFANA_PASSWORD = "local-example-password"
 ENVIRONMENT = {
@@ -57,8 +66,8 @@ def compose(project: str, *args: str, timeout: float = 120) -> str:
     return result.stdout.strip()
 
 
-def get(url: str, headers: dict[str, str] | None = None) -> Any:
-    with urlopen(Request(url, headers=headers or {}), timeout=5) as response:
+def get(url: str, headers: dict[str, str] | None = None, data: bytes | None = None) -> Any:
+    with urlopen(Request(url, data=data, headers=headers or {}), timeout=5) as response:
         return json.load(response)
 
 
@@ -80,6 +89,39 @@ def wait_for[T](what: str, probe: Callable[[], T | None], timeout_s: float) -> T
 
 def step(message: str, started: float) -> None:
     print(f"[{time.monotonic() - started:5.1f}s] {message}", flush=True)
+
+
+type GrafanaCall = Callable[[str, dict[str, Any] | None], Any]
+
+
+def has_finite_sample(answer: dict[str, Any]) -> bool:
+    """Whether a /api/ds/query answer holds a number; NaN and empty series do not count."""
+    return any(
+        isinstance(value, int | float) and math.isfinite(value)
+        for result in answer["results"].values()
+        for frame in result.get("frames", [])
+        for field, values in zip(frame["schema"]["fields"], frame["data"]["values"], strict=True)
+        if field["type"] == "number"
+        for value in values
+    )
+
+
+def verify_grafana(call: GrafanaCall, timeout_s: float) -> None:
+    """Every expected panel gets data by querying through Grafana and its data source."""
+    dashboard = call("/api/dashboards/uid/netmon", None)["dashboard"]
+    titles = [panel["title"] for panel in dashboard["panels"]]
+    assert sorted(titles) == sorted(PANELS), f"unexpected panels: {titles}"
+
+    def sample(query: dict[str, Any]) -> bool:
+        body = {"queries": [query], "from": "now-5m", "to": "now"}
+        return has_finite_sample(call("/api/ds/query", body))
+
+    for panel in dashboard["panels"]:
+        assert panel["targets"], f"panel {panel['title']!r} has no query"
+        for target in panel["targets"]:
+            assert target["datasource"]["uid"] == "prometheus", "unexpected data source"
+            query = {**target, "intervalMs": 5000, "maxDataPoints": 100}
+            wait_for(f"data for panel {panel['title']!r}", partial(sample, query), timeout_s)
 
 
 def scenario(project: str, started: float) -> None:
@@ -156,14 +198,14 @@ def scenario(project: str, started: float) -> None:
     step("Prometheus scrapes the API and 2 workers", started)
 
     token = b64encode(f"admin:{GRAFANA_PASSWORD}".encode()).decode()
-    auth = {"Authorization": f"Basic {token}"}
-    assert get(f"{grafana}/api/datasources/uid/prometheus", auth)["type"] == "prometheus"
-    dashboard = get(f"{grafana}/api/dashboards/uid/netmon", auth)["dashboard"]
-    for panel in dashboard["panels"]:
-        for target in panel["targets"]:
-            expression = target["expr"]
-            wait_for(f"data for panel {panel['title']!r}", partial(query, expression), 30)
-    step("Grafana has the data source and every panel query returns data", started)
+    auth = {"Authorization": f"Basic {token}", "Content-Type": "application/json"}
+
+    def grafana_call(path: str, body: dict[str, Any] | None) -> Any:
+        data = None if body is None else json.dumps(body).encode()
+        return get(f"{grafana}{path}", auth, data)
+
+    verify_grafana(grafana_call, 30)
+    step("Grafana returns data for the six panels through its data source", started)
 
 
 def main() -> None:
