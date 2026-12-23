@@ -189,3 +189,18 @@ de leitura das outras consultas. Esses gauges representam o banco inteiro e não
 pelo número de workers. Todos os estados aparecem, inclusive com valor zero. Se o banco estiver
 indisponível, a API retorna 503 com mensagem genérica. Nenhuma métrica usa IDs, nomes, alvos ou
 texto livre como label.
+
+## 12. Demonstração no Compose
+
+O serviço falso alterna sozinho entre saudável e com erro, usa só a biblioteca padrão e fica em
+`demo/`, fora da aplicação e da imagem dela. Ele e o worker dividem uma rede interna com sub-rede
+fixa (`DEMO_SUBNET`), a única que o worker recebe em `ALLOWED_PRIVATE_NETWORKS`. Banco, API,
+Prometheus e Grafana ficam fora dela, então um ativo apontado para eles continua recusado. O custo
+é que a sub-rede pode colidir com uma rede da máquina; nesse caso, basta trocar a variável. No
+Compose, `ALLOWED_PRIVATE_NETWORKS` do ambiente vale só para a API: o worker usa a sub-rede da
+demonstração.
+
+Os ativos de exemplo são criados pela própria API, por um serviço que roda uma vez e compara
+nomes antes de criar. O Prometheus descobre as réplicas do worker pelo DNS do Compose. Não há
+alertas nem Alertmanager. O cenário automatizado (`make scenario`) fica fora do `make check` e do
+CI porque demora e depende de baixar imagens.

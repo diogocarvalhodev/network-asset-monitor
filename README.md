@@ -13,9 +13,24 @@ Requer Docker.
 
 ```sh
 docker compose up --build -d --wait
-curl http://127.0.0.1:8010/health
-docker compose down
 ```
+
+Sobem a API, o worker, o PostgreSQL, o Prometheus, o Grafana e um serviço falso que alterna entre
+saudável e com erro a cada 60 s. Três ativos de exemplo são cadastrados sozinhos.
+
+- Painel: <http://127.0.0.1:3000> (usuário `admin`, senha `local-example-password`).
+- Prometheus: <http://127.0.0.1:9090>.
+- API: <http://127.0.0.1:8010/docs> (chave `local-example-key-not-a-secret`).
+
+```sh
+curl -H "X-API-Key: local-example-key-not-a-secret" http://127.0.0.1:8010/incidents
+docker compose logs -f fake        # webhooks recebidos
+docker compose up -d --wait --scale worker=2
+docker compose down                # com --volumes, apaga também os dados
+```
+
+`make scenario` roda o ciclo completo sozinho (queda, incidente, recuperação, webhooks e métricas)
+num projeto Compose separado, e o remove no fim. Requer Docker e `uv`.
 
 ## Testes
 
