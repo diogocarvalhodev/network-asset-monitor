@@ -14,6 +14,7 @@ from app.checks.result import CheckError, CheckOutcome
 from app.checks.runner import CheckRunner
 from app.db.models import Asset, CheckResult, Incident
 from app.db.queue import ApplyResult, Claim, apply_result, claim_due
+from app.worker import __main__ as entry
 from app.worker.loop import run_worker
 
 PAST = datetime(2000, 1, 1, tzinfo=UTC)
@@ -253,7 +254,7 @@ def test_application_rolls_back_all_writes_on_failure(database: Engine) -> None:
 def test_worker_checks_outside_transaction_and_drains_on_stop(database: Engine) -> None:
     asset_id = add_asset(database)
 
-    async def scenario():
+    async def scenario(database_executor):
         stop = asyncio.Event()
 
         async def check(kind, target, timeout_ms):
@@ -269,10 +270,72 @@ def test_worker_checks_outside_transaction_and_drains_on_stop(database: Engine) 
 
         runner = Mock(spec=CheckRunner)
         runner.run = AsyncMock(side_effect=check)
-        await asyncio.wait_for(run_worker(database, runner, 1, 60, stop), timeout=5)
+        await asyncio.wait_for(
+            run_worker(database, runner, 1, 60, stop, database_executor), timeout=5
+        )
         runner.run.assert_awaited_once()
 
-    asyncio.run(scenario())
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        asyncio.run(scenario(executor))
     assets, results, incidents = snapshot(database)
     assert len(results) == 1 and not incidents
     assert assets[0].state == "ok" and assets[0].claim_token is None
+
+
+def test_worker_database_work_survives_saturated_dns_executor(database: Engine) -> None:
+    add_asset(database)
+
+    async def scenario(database_executor):
+        running_loop = asyncio.get_running_loop()
+        running_loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
+        release = Event()
+        started = [asyncio.Event(), asyncio.Event()]
+
+        def blocked_dns(ready):
+            running_loop.call_soon_threadsafe(ready.set)
+            release.wait()
+
+        blocked = [running_loop.run_in_executor(None, blocked_dns, ready) for ready in started]
+        stop = asyncio.Event()
+
+        async def check(kind, target, timeout_ms):
+            stop.set()
+            return SUCCESS
+
+        runner = Mock(spec=CheckRunner)
+        runner.run = AsyncMock(side_effect=check)
+        try:
+            await asyncio.wait_for(asyncio.gather(*(ready.wait() for ready in started)), timeout=2)
+            await asyncio.wait_for(
+                run_worker(database, runner, 1, 60, stop, database_executor), timeout=2
+            )
+            runner.run.assert_awaited_once()
+            assets, results, incidents = snapshot(database)
+            assert len(results) == 1 and not incidents
+            assert assets[0].state == "ok" and assets[0].claim_token is None
+            assert all(not future.done() for future in blocked)
+        finally:
+            release.set()
+            await asyncio.gather(*blocked)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        asyncio.run(scenario(executor))
+
+
+def test_worker_database_connection_timeouts(database: Engine, monkeypatch) -> None:
+    async def inspect_connection(engine, *args):
+        with engine.connect() as conn:
+            assert conn.scalar(text("SHOW statement_timeout")) == "5s"
+            parameters = conn.connection.driver_connection.info.get_parameters()
+            assert parameters.get("keepalives", "1") == "1"
+            assert parameters.get("keepalives_idle") == "5"
+            assert parameters.get("keepalives_interval") == "2"
+            assert parameters.get("keepalives_count") == "3"
+            assert parameters.get("tcp_user_timeout") == "10000"
+
+    monkeypatch.setattr(entry, "run_worker", inspect_connection)
+    monkeypatch.setattr(entry.signal, "signal", Mock())
+    monkeypatch.setenv("ALLOWED_PRIVATE_NETWORKS", "")
+    monkeypatch.setenv("WORKER_CONCURRENCY", "1")
+    monkeypatch.setenv("WORKER_POLL_INTERVAL_S", "1")
+    entry.main()

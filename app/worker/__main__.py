@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import signal
+from concurrent.futures import ThreadPoolExecutor
 from threading import Timer
 from types import FrameType
 
@@ -33,8 +34,18 @@ def main() -> None:
         max_overflow=0,
         pool_timeout=5,
         hide_parameters=True,
-        connect_args={"connect_timeout": 5, "options": "-c statement_timeout=5000"},
+        connect_args={
+            "connect_timeout": 5,
+            "options": "-c statement_timeout=5000",
+            "keepalives": 1,
+            "keepalives_idle": 5,
+            "keepalives_interval": 2,
+            "keepalives_count": 3,
+            "tcp_user_timeout": 10000,
+        },
     )
+    # DNS lookups can occupy the default executor beyond the duration of a check.
+    database_executor = ThreadPoolExecutor(max_workers=concurrency + 1, thread_name_prefix="db")
     # A blocked DNS or database thread can outlive cancellation of its asyncio task.
     # Allow graceful draining first, then bound process exit even in that case.
     watchdog = Timer(SHUTDOWN_TIMEOUT_S + 5, os._exit, args=(0,))
@@ -54,11 +65,12 @@ def main() -> None:
 
         signal.signal(signal.SIGTERM, shutdown)
         signal.signal(signal.SIGINT, shutdown)
-        await run_worker(engine, runner, concurrency, poll_interval_s, stop)
+        await run_worker(engine, runner, concurrency, poll_interval_s, stop, database_executor)
 
     try:
         asyncio.run(run())
     finally:
+        database_executor.shutdown(wait=True, cancel_futures=True)
         engine.dispose()
         watchdog.cancel()
 

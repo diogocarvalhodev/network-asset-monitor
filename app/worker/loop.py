@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
@@ -12,7 +13,9 @@ logger = logging.getLogger(__name__)
 SHUTDOWN_TIMEOUT_S = 15
 
 
-async def check_one(engine: Engine, runner: CheckRunner, claim: Claim) -> None:
+async def check_one(
+    engine: Engine, runner: CheckRunner, claim: Claim, database_executor: ThreadPoolExecutor
+) -> None:
     try:
         outcome = await runner.run(CheckKind(claim.kind), claim.target, claim.timeout_ms)
     except Exception:
@@ -20,7 +23,9 @@ async def check_one(engine: Engine, runner: CheckRunner, claim: Claim) -> None:
         return
 
     try:
-        result = await asyncio.to_thread(apply_result, engine, claim, outcome)
+        result = await asyncio.get_running_loop().run_in_executor(
+            database_executor, apply_result, engine, claim, outcome
+        )
     except SQLAlchemyError:
         logger.error("asset_id=%s code=apply_database_error", claim.asset_id)
         return
@@ -40,7 +45,9 @@ async def run_worker(
     concurrency: int,
     poll_interval_s: float,
     stop: asyncio.Event,
+    database_executor: ThreadPoolExecutor,
 ) -> None:
+    event_loop = asyncio.get_running_loop()
     tasks: set[asyncio.Task[None]] = set()
     try:
         while not stop.is_set():
@@ -48,14 +55,18 @@ async def run_worker(
             free = concurrency - len(tasks)
             if free:
                 try:
-                    claims = await asyncio.to_thread(claim_due, engine, free)
+                    claims = await event_loop.run_in_executor(
+                        database_executor, claim_due, engine, free
+                    )
                 except SQLAlchemyError:
                     logger.error("code=claim_database_error")
                 else:
                     for claim in claims:
                         if stop.is_set():
                             break
-                        tasks.add(asyncio.create_task(check_one(engine, runner, claim)))
+                        tasks.add(
+                            asyncio.create_task(check_one(engine, runner, claim, database_executor))
+                        )
 
             try:
                 await asyncio.wait_for(stop.wait(), timeout=poll_interval_s)

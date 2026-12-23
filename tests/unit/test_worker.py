@@ -1,10 +1,13 @@
 import asyncio
+import logging
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -39,7 +42,7 @@ def test_worker_retries_database_and_fills_free_slots(monkeypatch, caplog):
         applied.append(claim.asset_id)
         return ApplyResult(True)
 
-    async def scenario():
+    async def scenario(database_executor):
         stop = asyncio.Event()
         third_started = asyncio.Event()
 
@@ -57,9 +60,12 @@ def test_worker_retries_database_and_fills_free_slots(monkeypatch, caplog):
         runner.run = AsyncMock(side_effect=check)
         monkeypatch.setattr(loop, "claim_due", claim_due)
         monkeypatch.setattr(loop, "apply_result", apply_result)
-        await asyncio.wait_for(loop.run_worker(engine, runner, 2, 0.01, stop), timeout=5)
+        await asyncio.wait_for(
+            loop.run_worker(engine, runner, 2, 0.01, stop, database_executor), timeout=5
+        )
 
-    asyncio.run(scenario())
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        asyncio.run(scenario(executor))
     assert claim_calls == [2, 2, 1]
     assert sorted(applied) == [2, 3]
     assert "code=claim_database_error" in caplog.text
@@ -76,7 +82,7 @@ def test_shutdown_cancels_unfinished_check(monkeypatch):
     monkeypatch.setattr(loop, "apply_result", applied)
     monkeypatch.setattr(loop, "claim_due", claims)
 
-    async def scenario():
+    async def scenario(database_executor):
         stop = asyncio.Event()
         cancelled = asyncio.Event()
 
@@ -89,10 +95,13 @@ def test_shutdown_cancels_unfinished_check(monkeypatch):
 
         runner = Mock(spec=CheckRunner)
         runner.run = AsyncMock(side_effect=check)
-        await asyncio.wait_for(loop.run_worker(engine, runner, 1, 60, stop), timeout=5)
+        await asyncio.wait_for(
+            loop.run_worker(engine, runner, 1, 60, stop, database_executor), timeout=5
+        )
         assert cancelled.is_set()
 
-    asyncio.run(scenario())
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        asyncio.run(scenario(executor))
     claims.assert_called_once_with(engine, 1)
     applied.assert_not_called()
 
@@ -104,9 +113,21 @@ def test_application_database_failure_is_logged_without_details(monkeypatch, cap
     monkeypatch.setattr(
         loop, "apply_result", Mock(side_effect=SQLAlchemyError("synthetic database error"))
     )
-    asyncio.run(loop.check_one(engine, runner, new_claim(1)))
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        asyncio.run(loop.check_one(engine, runner, new_claim(1), executor))
     assert "asset_id=1 code=apply_database_error" in caplog.text
     assert "synthetic" not in caplog.text and ".invalid" not in caplog.text
+
+
+def test_discarded_result_is_logged(monkeypatch, caplog):
+    engine = Mock(spec=Engine)
+    runner = Mock(spec=CheckRunner)
+    runner.run = AsyncMock(return_value=CheckOutcome(True))
+    monkeypatch.setattr(loop, "apply_result", Mock(return_value=ApplyResult(False)))
+    with caplog.at_level(logging.INFO, logger=loop.__name__):
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            asyncio.run(loop.check_one(engine, runner, new_claim(1), executor))
+    assert "asset_id=1 code=discarded" in caplog.text
 
 
 def test_entrypoint_handles_sigterm_and_keeps_library_logs_private():
@@ -117,7 +138,7 @@ import logging
 import signal
 from app.worker import __main__ as entry
 
-async def observe_shutdown(engine, runner, concurrency, poll_interval_s, stop):
+async def observe_shutdown(engine, runner, concurrency, poll_interval_s, stop, database_executor):
     assert concurrency == 3 and poll_interval_s == 2
     logging.getLogger("httpx").info("synthetic target details")
     logging.getLogger("sqlalchemy.pool").critical("synthetic database details")
@@ -146,3 +167,53 @@ entry.main()
     assert "stopped" in result.stdout
     assert "asset_id=1 code=ok" in result.stderr
     assert "synthetic" not in result.stderr
+
+
+@pytest.mark.parametrize("blocked_pool", ["default", "database"])
+def test_watchdog_exits_with_blocked_executor(blocked_pool):
+    script = """
+import asyncio
+import signal
+import sys
+from threading import Event, Timer
+from app.worker import __main__ as entry
+
+# Keep the actual watchdog and shorten only its deadline.
+entry.Timer = lambda interval, function, args: Timer(0.5, function, args=args)
+
+async def observe_shutdown(engine, runner, concurrency, poll_interval_s, stop, database_executor):
+    running_loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    blocked = Event()
+
+    def block():
+        running_loop.call_soon_threadsafe(started.set)
+        blocked.wait()
+
+    pool = None
+    if sys.argv[1] == "database":
+        pool = database_executor
+    running_loop.run_in_executor(pool, block)
+    await asyncio.wait_for(started.wait(), timeout=2)
+    signal.raise_signal(signal.SIGTERM)
+    await asyncio.wait_for(stop.wait(), timeout=2)
+    print("stopped with thread blocked", flush=True)
+
+entry.run_worker = observe_shutdown
+entry.main()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, blocked_pool],
+        env=os.environ
+        | {
+            "DATABASE_URL": "postgresql+psycopg://demo:demo_password@localhost:5432/netmon",
+            "ALLOWED_PRIVATE_NETWORKS": "",
+            "WORKER_CONCURRENCY": "1",
+            "WORKER_POLL_INTERVAL_S": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "stopped with thread blocked" in result.stdout
