@@ -174,6 +174,7 @@ O watchdog de 20 segundos também cobre o encerramento do executor do webhook.
 
 Cada processo worker mantém seu próprio registro Prometheus, exposto em `WORKER_METRICS_PORT`
 (padrão 9100). No Compose, a porta é acessível pela rede interna, sem publicação no host.
+Fora do Compose, a porta de métricas do worker escuta em todas as interfaces, sem autenticação.
 
 - `netmon_checks_total{kind,result}` conta os resultados de checagem após a tentativa de
   aplicação (inclusive descartes e falhas de aplicação), com resultado `success` ou `failure`.
