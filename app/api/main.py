@@ -31,6 +31,9 @@ KNOWN_LOCATIONS = frozenset(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # A URL holds whatever the client put in it, a key included. Done here because Uvicorn
+    # configures logging, which re-enables loggers, possibly after this module is imported.
+    logging.getLogger("uvicorn.access").disabled = True
     # Any invalid setting raises here and the API does not start.
     app.state.api_key = api_key().encode()
     app.state.policy = TargetPolicy(allowed_private_networks())
