@@ -132,7 +132,9 @@ def _parse(kind: CheckKind, target: str) -> Target:
         url = httpx.URL(target)
     except httpx.InvalidURL:
         raise TargetRejected(CheckError.INVALID_TARGET) from None
-    if url.scheme not in ("http", "https") or url.userinfo:
+    # httpx drops an empty userinfo ("http://@host"), so look for it in the original text.
+    authority = re.split(r"[/?#]", target.partition("//")[2], maxsplit=1)[0]
+    if url.scheme not in ("http", "https") or "@" in authority:
         raise TargetRejected(CheckError.INVALID_TARGET)
     if url.port is not None:
         _parse_port(url.port)

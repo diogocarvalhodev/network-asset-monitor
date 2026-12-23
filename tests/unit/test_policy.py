@@ -148,6 +148,7 @@ def test_dns_failure_does_not_leak_the_name() -> None:
     [
         ("http", "http://asset.example", "asset.example", None),
         ("http", "HTTPS://Asset.Example:8443/health?full=1", "asset.example", None),
+        ("http", "http://asset.example/@user?at=@#@", "asset.example", None),
         ("http", f"http://[{PUBLIC_V6}]:8080/", ip_address(PUBLIC_V6), None),
         ("tcp", "asset.example:443", "asset.example", 443),
         ("tcp", f"{PUBLIC_V4}:65535", ip_address(PUBLIC_V4), 65535),
@@ -178,6 +179,9 @@ def test_valid_targets(kind: str, target: str, host: object, port: int | None) -
         ("http", "http://user@asset.example"),
         ("http", "http://user:secret@asset.example"),
         ("http", "http://:secret@asset.example"),
+        ("http", "http://@asset.example"),
+        ("http", "http://:@asset.example/health"),
+        ("http", "https://@asset.example?full=1"),
         ("http", "http://asset.example:0"),
         ("http", "http://asset.example:65536"),
         ("http", "http://asset.example:port"),
