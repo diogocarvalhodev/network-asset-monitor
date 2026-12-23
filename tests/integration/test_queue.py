@@ -2,7 +2,6 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Event
-from time import monotonic
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -16,6 +15,7 @@ from app.db.models import Asset, CheckResult, Incident
 from app.db.queue import ApplyResult, Claim, apply_result, claim_due
 from app.worker import __main__ as entry
 from app.worker.loop import run_worker
+from tests.integration.locks import wait_for_lock_waiters
 
 PAST = datetime(2000, 1, 1, tzinfo=UTC)
 FUTURE = datetime(2099, 1, 1, tzinfo=UTC)
@@ -56,21 +56,6 @@ def snapshot(database: Engine) -> tuple[list, list, list]:
             conn.execute(select(CheckResult).order_by(CheckResult.id)).all(),
             conn.execute(select(Incident).order_by(Incident.id)).all(),
         )
-
-
-def wait_for_lock_waiters(database: Engine, count: int) -> None:
-    # Observe the actual PostgreSQL lock wait, without timing assumptions.
-    deadline = monotonic() + 5
-    statement = text(
-        "SELECT count(*) FROM pg_stat_activity "
-        "WHERE datname = current_database() AND wait_event_type = 'Lock' "
-        "AND cardinality(pg_blocking_pids(pid)) > 0"
-    )
-    with database.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-        while monotonic() < deadline:
-            if conn.execute(statement).scalar_one() >= count:
-                return
-    pytest.fail("workers did not reach the row lock")
 
 
 def test_claim_order_limit_and_skip_locked(database: Engine) -> None:

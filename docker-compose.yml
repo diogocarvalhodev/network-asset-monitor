@@ -21,6 +21,8 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://demo:demo_password@db:5432/netmon
       ALLOWED_PRIVATE_NETWORKS: ${ALLOWED_PRIVATE_NETWORKS:-}
+      # Example key for local use only; the port below is bound to 127.0.0.1.
+      API_KEY: ${API_KEY:-local-example-key-not-a-secret}
     depends_on:
       db:
         condition: service_healthy
