@@ -91,10 +91,23 @@ Se o worker cair ou a checagem tiver um erro inesperado, outro worker pode assum
 A checagem pode se repetir. Um resultado atrasado ou reaplicado é descartado, e os índices únicos
 protegem também o histórico por tentativa e o incidente aberto por ativo.
 
-O loop usa `asyncio` para as checagens e `asyncio.to_thread` para o SQLAlchemy síncrono.
+O loop usa `asyncio` para as checagens e um executor próprio de threads (`run_in_executor`) para
+o SQLAlchemy síncrono. O executor tem `WORKER_CONCURRENCY + 1` threads, o mesmo tamanho do pool
+de conexões. Assim, consultas DNS presas no executor padrão do loop não bloqueiam o claim nem
+a aplicação dos resultados. Muitas consultas presas ainda podem gerar `dns_timeout` em ativos
+saudáveis cadastrados por nome, pois disputam as threads do DNS.
+
 `WORKER_CONCURRENCY` (1 a 32, padrão 8) limita as checagens simultâneas por processo e
-`WORKER_POLL_INTERVAL_S` (1 a 60, padrão 1) controla a pausa entre buscas. Se o banco falhar,
-o worker registra um código e volta a buscar após a pausa. Erros de aplicação deixam o lease
-disponível para expirar. Ao receber SIGTERM, o worker encerra as buscas e dá até 15 segundos
-para as tarefas em andamento terminarem antes de cancelá-las. Há um limite total de 20 segundos
-para a saída do processo, inclusive quando uma thread de DNS ou banco não responde ao cancelamento.
+`WORKER_POLL_INTERVAL_S` (1 a 60, padrão 1) controla a pausa entre buscas. O acesso ao banco tem
+prazos de 5 segundos para conexão, espera no pool e execução de cada instrução no servidor.
+Para detectar perda da conexão TCP, o cliente configura keepalive após 5 segundos ociosos,
+com 3 sondas a cada 2 segundos, e `tcp_user_timeout` de 10 segundos, quando suportados pelo
+sistema operacional. Esses parâmetros ajudam a detectar uma interrupção da rede antes do
+fim do lease. Se o servidor congelar com o TCP ainda respondendo, a consulta pode ficar presa,
+pois o prazo da instrução depende do próprio PostgreSQL.
+
+Quando detecta falha de banco, o worker registra um código e volta a buscar após a pausa.
+Erros de aplicação deixam o lease disponível para expirar. Ao receber SIGTERM, o worker
+encerra as buscas e dá até 15 segundos para as tarefas em andamento terminarem antes de
+cancelá-las. Há um limite total de 20 segundos para a saída do processo, inclusive durante
+o encerramento dos executores de DNS e banco, caso uma thread continue bloqueada.
