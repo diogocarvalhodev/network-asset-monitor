@@ -81,7 +81,13 @@ def down_asset_with_claim(database: Engine, client: TestClient):
 def test_every_route_requires_the_key(client: TestClient) -> None:
     routes = [route for route in app.routes if isinstance(route, Route)]
     assert {route.path for route in routes} >= PUBLIC_PATHS
-    assert PUBLIC_PATHS == {"/health", "/docs", "/docs/oauth2-redirect", "/openapi.json"}
+    assert PUBLIC_PATHS == {
+        "/health",
+        "/metrics",
+        "/docs",
+        "/docs/oauth2-redirect",
+        "/openapi.json",
+    }
     checked = set()
     client.headers.clear()
     for route in routes:
@@ -446,7 +452,7 @@ def test_patch_and_apply_at_the_same_time(
     stored = incidents(database)
     assert all(incident.closed_at is not None for incident in stored)
     if first == "apply":
-        assert outcomes["apply"] == ApplyResult(True, opened_incident=opens)
+        assert outcomes["apply"].applied and outcomes["apply"].opened_incident == opens
         assert len(results(database)) == 1 and len(stored) == int(opens)
     else:
         assert outcomes["apply"] == ApplyResult(False)
@@ -483,8 +489,57 @@ def test_database_outage(database: Engine, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("DATABASE_URL", missing.render_as_string(hide_password=False))
     with TestClient(app, headers=AUTH) as client:
         response = client.get("/assets")
+        client.headers.clear()
+        scrape = client.get("/metrics")
+        assert scrape.status_code == 503
+        assert scrape.json() == response.json()
         assert client.get("/health").status_code == 200
     assert (response.status_code, response.json()) == (
         503,
         {"detail": "Banco de dados indisponível."},
     )
+
+
+def test_metrics_are_public_and_read_current_database_state(client: TestClient, database: Engine):
+    from prometheus_client.parser import text_string_to_metric_families
+
+    client.headers.clear()
+
+    def scrape():
+        response = client.get("/metrics")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/plain")
+        assert "synthetic" not in response.text and "example.invalid" not in response.text
+        return {
+            (sample.name, tuple(sample.labels.items())): sample.value
+            for family in text_string_to_metric_families(response.text)
+            for sample in family.samples
+        }
+
+    expected = {
+        ("netmon_assets", (("state", state),)): 0 for state in ("unknown", "ok", "degraded", "down")
+    } | {("netmon_open_incidents", ()): 0}
+    assert scrape() == expected
+    asset_id = add_asset(database, fail_threshold=1)
+    add_asset(database, state="ok", next_check_at=FUTURE)
+    add_asset(database, state="degraded", next_check_at=FUTURE)
+    add_asset(database, enabled=False)
+    (claim,) = claim_due(database, 1)
+    assert claim.asset_id == asset_id
+    assert apply_result(database, claim, FAILURE).opened_incident
+    expected.update(
+        {
+            ("netmon_assets", (("state", state),)): 1
+            for state in ("unknown", "ok", "degraded", "down")
+        }
+    )
+    expected[("netmon_open_incidents", ())] = 1
+    assert scrape() == expected
+    assert scrape() == expected
+
+    response = client.patch(f"/assets/{asset_id}", json={"enabled": False}, headers=AUTH)
+    assert response.status_code == 200
+    expected[("netmon_assets", (("state", "down"),))] = 0
+    expected[("netmon_assets", (("state", "unknown"),))] = 2
+    expected[("netmon_open_incidents", ())] = 0
+    assert scrape() == expected

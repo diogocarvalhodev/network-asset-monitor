@@ -6,17 +6,28 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Timer
 from types import FrameType
 
+from prometheus_client import start_http_server
 from sqlalchemy import create_engine
 
 from app.checks.policy import TargetPolicy
 from app.checks.runner import CheckRunner
+from app.notify.webhook import (
+    WEBHOOK_CONCURRENCY,
+    Notifier,
+    WebhookResolver,
+    WebhookSender,
+    parse_webhook,
+)
 from app.settings import (
     allowed_private_networks,
     database_url,
+    webhook_url,
     worker_concurrency,
+    worker_metrics_port,
     worker_poll_interval_s,
 )
 from app.worker.loop import SHUTDOWN_TIMEOUT_S, run_worker
+from app.worker.metrics import WorkerMetrics
 
 
 def main() -> None:
@@ -26,7 +37,11 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, handlers=[handler])
     concurrency = worker_concurrency()
     poll_interval_s = worker_poll_interval_s()
-    runner = CheckRunner(TargetPolicy(allowed_private_networks()))
+    port = worker_metrics_port()
+    networks = allowed_private_networks()
+    policy = TargetPolicy(networks)
+    target = parse_webhook(policy, webhook_url())
+    runner = CheckRunner(policy)
     engine = create_engine(
         database_url(),
         pool_pre_ping=True,
@@ -46,6 +61,15 @@ def main() -> None:
     )
     # DNS lookups can occupy the default executor beyond the duration of a check.
     database_executor = ThreadPoolExecutor(max_workers=concurrency + 1, thread_name_prefix="db")
+    metrics = WorkerMetrics()
+    webhook_executor = ThreadPoolExecutor(
+        max_workers=WEBHOOK_CONCURRENCY, thread_name_prefix="webhook-dns"
+    )
+    notifier = None
+    if target is not None:
+        webhook_policy = TargetPolicy(networks, resolver=WebhookResolver(webhook_executor))
+        notifier = Notifier(WebhookSender(webhook_policy, target), metrics)
+
     # A blocked DNS or database thread can outlive cancellation of its asyncio task.
     # Allow graceful draining first, then bound process exit even in that case.
     watchdog = Timer(SHUTDOWN_TIMEOUT_S + 5, os._exit, args=(0,))
@@ -65,11 +89,20 @@ def main() -> None:
 
         signal.signal(signal.SIGTERM, shutdown)
         signal.signal(signal.SIGINT, shutdown)
-        await run_worker(engine, runner, concurrency, poll_interval_s, stop, database_executor)
+        await run_worker(
+            engine, runner, concurrency, poll_interval_s, stop, database_executor, metrics, notifier
+        )
 
     try:
-        asyncio.run(run())
+        server, thread = start_http_server(port, registry=metrics.registry)
+        try:
+            asyncio.run(run())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
     finally:
+        webhook_executor.shutdown(wait=True, cancel_futures=True)
         database_executor.shutdown(wait=True, cancel_futures=True)
         engine.dispose()
         watchdog.cancel()

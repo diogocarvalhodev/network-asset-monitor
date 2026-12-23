@@ -12,9 +12,11 @@ from sqlalchemy.orm import Session
 from app.checks.result import CheckError, CheckOutcome
 from app.checks.runner import CheckRunner
 from app.db.models import Asset, CheckResult, Incident
-from app.db.queue import ApplyResult, Claim, apply_result, claim_due
+from app.db.queue import ApplyResult, Claim, IncidentEvent, apply_result, claim_due
+from app.notify.webhook import Notifier, WebhookSender
 from app.worker import __main__ as entry
-from app.worker.loop import run_worker
+from app.worker.loop import check_one, run_worker
+from app.worker.metrics import WorkerMetrics
 from tests.integration.locks import wait_for_lock_waiters
 
 PAST = datetime(2000, 1, 1, tzinfo=UTC)
@@ -193,7 +195,7 @@ def test_concurrent_duplicate_opens_and_closes_incident_once(database: Engine) -
     change_asset(database, asset_id, next_check_at=PAST)
     (claim,) = claim_due(database, 1)
     results = apply_twice_concurrently(database, claim, FAILURE)
-    assert results.count(ApplyResult(True, opened_incident=True)) == 1
+    assert sum(result.opened_incident for result in results) == 1
     assert results.count(ApplyResult(False)) == 1
     assets, checks, incidents = snapshot(database)
     assert (assets[0].state, assets[0].fail_streak, assets[0].success_streak) == ("down", 2, 0)
@@ -208,7 +210,7 @@ def test_concurrent_duplicate_opens_and_closes_incident_once(database: Engine) -
     change_asset(database, asset_id, next_check_at=PAST)
     (claim,) = claim_due(database, 1)
     results = apply_twice_concurrently(database, claim, SUCCESS)
-    assert results.count(ApplyResult(True, closed_incident=True)) == 1
+    assert sum(result.closed_incident for result in results) == 1
     assert results.count(ApplyResult(False)) == 1
     assets, checks, incidents = snapshot(database)
     assert (assets[0].state, assets[0].fail_streak, assets[0].success_streak) == ("ok", 0, 2)
@@ -233,7 +235,7 @@ def test_application_rolls_back_all_writes_on_failure(database: Engine) -> None:
         event.remove(Session, "after_flush", fail_after_flush)
 
     assert snapshot(database) == before
-    assert apply_result(database, claim, FAILURE) == ApplyResult(True, opened_incident=True)
+    assert apply_result(database, claim, FAILURE).opened_incident
 
 
 def test_worker_checks_outside_transaction_and_drains_on_stop(database: Engine) -> None:
@@ -256,7 +258,7 @@ def test_worker_checks_outside_transaction_and_drains_on_stop(database: Engine) 
         runner = Mock(spec=CheckRunner)
         runner.run = AsyncMock(side_effect=check)
         await asyncio.wait_for(
-            run_worker(database, runner, 1, 60, stop, database_executor), timeout=5
+            run_worker(database, runner, 1, 60, stop, database_executor, WorkerMetrics()), timeout=5
         )
         runner.run.assert_awaited_once()
 
@@ -292,7 +294,8 @@ def test_worker_database_work_survives_saturated_dns_executor(database: Engine) 
         try:
             await asyncio.wait_for(asyncio.gather(*(ready.wait() for ready in started)), timeout=2)
             await asyncio.wait_for(
-                run_worker(database, runner, 1, 60, stop, database_executor), timeout=2
+                run_worker(database, runner, 1, 60, stop, database_executor, WorkerMetrics()),
+                timeout=2,
             )
             runner.run.assert_awaited_once()
             assets, results, incidents = snapshot(database)
@@ -308,7 +311,11 @@ def test_worker_database_work_survives_saturated_dns_executor(database: Engine) 
 
 
 def test_worker_database_connection_timeouts(database: Engine, monkeypatch) -> None:
-    async def inspect_connection(engine, *args):
+    async def inspect_connection(
+        engine, runner, concurrency, poll_interval_s, stop, database_executor, metrics, notifier
+    ):
+        entry.start_http_server.assert_called_once_with(9100, registry=metrics.registry)
+        assert notifier is None
         with engine.connect() as conn:
             assert conn.scalar(text("SHOW statement_timeout")) == "5s"
             parameters = conn.connection.driver_connection.info.get_parameters()
@@ -323,4 +330,127 @@ def test_worker_database_connection_timeouts(database: Engine, monkeypatch) -> N
     monkeypatch.setenv("ALLOWED_PRIVATE_NETWORKS", "")
     monkeypatch.setenv("WORKER_CONCURRENCY", "1")
     monkeypatch.setenv("WORKER_POLL_INTERVAL_S", "1")
+    monkeypatch.setattr(entry, "start_http_server", Mock(return_value=(Mock(), Mock())))
+    monkeypatch.setenv("WEBHOOK_URL", "")
+    monkeypatch.setenv("WORKER_METRICS_PORT", "9100")
     entry.main()
+
+
+def test_notification_after_commit_recovery_and_discard(database: Engine) -> None:
+    asset_id = add_asset(database, fail_threshold=1, recover_threshold=1)
+    (claim,) = claim_due(database, 1)
+
+    async def scenario(executor):
+        loop = asyncio.get_running_loop()
+        committing, sent = asyncio.Event(), asyncio.Event()
+        release = Event()
+        notifications = []
+        metrics = WorkerMetrics()
+
+        def hold_commit(session):
+            loop.call_soon_threadsafe(committing.set)
+            assert release.wait(5)
+
+        async def send(notification):
+            _, checks, incidents = snapshot(database)
+            incident = incidents[0]
+            assert notification.incident_id == incident.id
+            assert notification.asset_id == asset_id
+            assert notification.at == checks[-1].at
+            assert notification.at.utcoffset() == timedelta(0)
+            assert notification.asset_name == "synthetic asset"
+            if notification.event == "incident.opened":
+                assert incident.closed_at is None and incident.reason == notification.reason
+            else:
+                assert incident.closed_at == notification.at
+                assert incident.close_reason == notification.reason
+            notifications.append(notification)
+            sent.set()
+            return "success"
+
+        sender = Mock(spec=WebhookSender)
+        sender.send = AsyncMock(side_effect=send)
+        notifier = Notifier(sender, metrics)
+        notifier.start()
+        runner = Mock(spec=CheckRunner)
+        runner.run = AsyncMock(return_value=FAILURE)
+        event.listen(Session, "before_commit", hold_commit)
+        application = asyncio.create_task(
+            check_one(database, runner, claim, executor, metrics, notifier)
+        )
+        try:
+            await asyncio.wait_for(committing.wait(), 5)
+            sender.send.assert_not_awaited()
+            assert not snapshot(database)[2]
+        finally:
+            release.set()
+            await asyncio.wait_for(application, 5)
+            event.remove(Session, "before_commit", hold_commit)
+        await asyncio.wait_for(sent.wait(), 5)
+
+        # The original claim is now stale and cannot produce another notification.
+        await check_one(database, runner, claim, executor, metrics, notifier)
+        change_asset(database, asset_id, next_check_at=PAST)
+        (recovery_claim,) = claim_due(database, 1)
+        runner.run.return_value = SUCCESS
+        await check_one(database, runner, recovery_claim, executor, metrics, notifier)
+        await notifier.close(loop.time() + 5)
+
+        assert len(notifications) == 2
+        opened, recovered = notifications
+        assert opened == IncidentEvent(
+            "incident.opened", opened.incident_id, asset_id, "synthetic asset", opened.at, "timeout"
+        )
+        assert recovered == IncidentEvent(
+            "incident.recovered",
+            opened.incident_id,
+            asset_id,
+            "synthetic asset",
+            recovered.at,
+            "recovered",
+        )
+        assert metrics.registry.get_sample_value("netmon_discarded_results_total") == 1
+        assert (
+            metrics.registry.get_sample_value(
+                "netmon_checks_total", {"kind": "http", "result": "failure"}
+            )
+            == 2
+        )
+        assert (
+            metrics.registry.get_sample_value(
+                "netmon_checks_total", {"kind": "http", "result": "success"}
+            )
+            == 1
+        )
+        assert (
+            metrics.registry.get_sample_value(
+                "netmon_check_duration_seconds_count", {"kind": "http"}
+            )
+            == 3
+        )
+        assert (
+            metrics.registry.get_sample_value("netmon_webhooks_total", {"result": "success"}) == 2
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        asyncio.run(scenario(executor))
+
+
+def test_rollback_never_notifies(database: Engine):
+    add_asset(database, fail_threshold=1)
+    (claim,) = claim_due(database, 1)
+    runner = Mock(spec=CheckRunner)
+    runner.run = AsyncMock(return_value=FAILURE)
+    notifier = Mock(spec=Notifier)
+
+    def fail_commit(session):
+        raise RuntimeError("synthetic rollback")
+
+    event.listen(Session, "before_commit", fail_commit)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            asyncio.run(check_one(database, runner, claim, executor, WorkerMetrics(), notifier))
+    finally:
+        event.remove(Session, "before_commit", fail_commit)
+    notifier.enqueue.assert_not_called()
+    assert not snapshot(database)[2]

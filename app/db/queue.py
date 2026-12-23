@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import Engine, func, or_, select
@@ -22,10 +23,27 @@ class Claim:
 
 
 @dataclass(frozen=True)
+class IncidentEvent:
+    event: Literal["incident.opened", "incident.recovered"]
+    incident_id: int
+    asset_id: int
+    asset_name: str
+    at: datetime
+    reason: str
+
+
+@dataclass(frozen=True)
 class ApplyResult:
     applied: bool
-    opened_incident: bool = False
-    closed_incident: bool = False
+    notification: IncidentEvent | None = None
+
+    @property
+    def opened_incident(self) -> bool:
+        return self.notification is not None and self.notification.event == "incident.opened"
+
+    @property
+    def closed_incident(self) -> bool:
+        return self.notification is not None and self.notification.event == "incident.recovered"
 
 
 def _database_now(session: Session) -> datetime:
@@ -92,8 +110,10 @@ def apply_result(engine: Engine, claim: Claim, outcome: CheckOutcome) -> ApplyRe
                 error=outcome.error,
             )
         )
+        incident = None
         if change.open_incident:
-            session.add(Incident(asset_id=asset.id, opened_at=now, reason=outcome.error))
+            incident = Incident(asset_id=asset.id, opened_at=now, reason=outcome.error)
+            session.add(incident)
         if change.close_incident:
             incident = session.scalars(
                 select(Incident).where(Incident.asset_id == asset.id, Incident.closed_at.is_(None))
@@ -107,4 +127,16 @@ def apply_result(engine: Engine, claim: Claim, outcome: CheckOutcome) -> ApplyRe
         asset.next_check_at = now + timedelta(seconds=asset.interval_s)
         asset.claim_token = None
         asset.lease_until = None
-        return ApplyResult(True, change.open_incident, change.close_incident)
+
+        notification = None
+        if incident is not None:
+            session.flush()
+            notification = IncidentEvent(
+                "incident.opened" if change.open_incident else "incident.recovered",
+                incident.id,
+                asset.id,
+                asset.name,
+                now,
+                incident.reason if change.open_incident else "recovered",
+            )
+        return ApplyResult(True, notification)

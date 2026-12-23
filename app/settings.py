@@ -39,6 +39,14 @@ def worker_poll_interval_s() -> int:
     return _bounded_int("WORKER_POLL_INTERVAL_S", 1, 1, 60)
 
 
+def worker_metrics_port() -> int:
+    return _bounded_int("WORKER_METRICS_PORT", 9100, 1, 65535)
+
+
+def webhook_url() -> str:
+    return os.environ.get("WEBHOOK_URL", "")
+
+
 def allowed_private_networks() -> tuple[IPNetwork, ...]:
     """Private networks the operator lets checks reach. Raises ValueError if misconfigured."""
     value = os.environ.get("ALLOWED_PRIVATE_NETWORKS", "").strip()

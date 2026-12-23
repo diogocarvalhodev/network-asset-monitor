@@ -9,6 +9,7 @@ from app.settings import (
     allowed_private_networks,
     api_key,
     worker_concurrency,
+    worker_metrics_port,
     worker_poll_interval_s,
 )
 
@@ -73,6 +74,7 @@ def test_invalid_value_prevents_startup() -> None:
     [
         ("WORKER_CONCURRENCY", worker_concurrency, 8, 32),
         ("WORKER_POLL_INTERVAL_S", worker_poll_interval_s, 1, 60),
+        ("WORKER_METRICS_PORT", worker_metrics_port, 9100, 65535),
     ],
 )
 def test_worker_settings(monkeypatch, name, read, default, maximum):
